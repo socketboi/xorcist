@@ -1296,10 +1296,10 @@ mod tests {
         ApuFree(c);
     }
 
-    /// The state of each heap counts what was allocated from it. (Other
-    /// tests share the heap, so the counts are lower bounds.)
+    /// The state of each heap counts what was allocated from it.
     #[test]
     fn heap_state_counts_each_heap() {
+        let _serial = lock(&CONTEXT_TESTS);
         let mut ptr = std::ptr::null_mut();
         assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
         let mut state = ApuHeapState::default();
