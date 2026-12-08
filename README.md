@@ -2,6 +2,16 @@
 
 Xorcist is an experimental Windows compatibility layer for Xbox Series X|S applications. It runs guest x86-64 code and translates graphics calls and shaders to Windows D3D12. Compatibility varies by title and GPU. Xorcist builds on [VIctory](https://github.com/Marvisak/VIctory) and is distributed under GPL-3.0-or-later. See [Credits](docs/credits.md).
 
+## Donations
+
+**Toncoin (TON)**
+
+```text
+UQC2XrNE9q0FMa-zsCFok4HxwoYLY1CR36G4d2euQCKQFtqK
+```
+
+See [Supporting Xorcist](docs/SUPPORT.md) for the transfer network.
+
 ## Build on Windows
 
 Install Git, Rust through rustup, and Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The repository pins Rust and the `x86_64-pc-windows-msvc` target in [rust-toolchain.toml](rust-toolchain.toml). A clean offline build also needs the crates recorded in `Cargo.lock` cached locally.
