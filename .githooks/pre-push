@@ -1,0 +1,3 @@
+#!/bin/sh
+# Inspect commits rather than the working directory or only the resulting tree.
+exec cargo xtask check-push "$1"

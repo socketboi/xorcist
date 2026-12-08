@@ -1,0 +1,963 @@
+//! A draw-time proof of resource heap accesses, from the final emitted shader.
+//! The proof uses the same user-data buffer and i32 arithmetic as DXIL.
+
+use super::HostShader;
+use crate::{Container, DxilProgram, FourCC};
+use std::cell::RefCell;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapReadKind {
+    Raw,
+    RawUav,
+    UintTexture2DUav,
+    FloatTexture2DUav,
+    Typed(TypedComponent),
+    Texture { dimension: u8 },
+    Constant,
+}
+
+/// The numeric interpretation required by the shader's typed buffer load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedComponent {
+    Float,
+    Signed,
+    Unsigned,
+    /// The shader selects the numeric interpretation from the native slot's view word.
+    FromView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeapRead {
+    pub kind: HeapReadKind,
+    pub index: HeapIndex,
+    /// The index is in guest space and the emitted shader searches the sparse table.
+    pub sparse: bool,
+    pub(super) condition: Option<(HeapIndex, bool)>,
+    pub(super) gpu_condition: Option<(HeapIndex, bool)>,
+    /// The user dword and descriptor offset when every use of that dword
+    /// permits rebasing the table as a unit.
+    pub table_entry: Option<(u32, u32)>,
+}
+
+impl HeapRead {
+    pub fn needs_raster_bound(&self) -> bool {
+        self.sparse && self.index.needs_narrowing(super::view_heap_limit().max(1))
+    }
+
+    pub fn selector_rounds(&self, gpu: bool) -> usize {
+        self.condition(gpu).map_or(0, |(test, _)| test.selector_rounds()) + self.index.selector_rounds()
+    }
+
+    /// False when the bound user data proves that this handle is not used.
+    pub fn is_used(&self, user: &[u32]) -> Option<bool> {
+        self.is_used_with(user, false, |_| None)
+    }
+
+    fn condition(&self, gpu: bool) -> Option<&(HeapIndex, bool)> {
+        self.condition.as_ref().or(if gpu { self.gpu_condition.as_ref() } else { None })
+    }
+
+    pub fn is_used_with(
+        &self, user: &[u32], gpu: bool, fetch: impl FnMut(RawSelectorInput) -> Option<u32>,
+    ) -> Option<bool> {
+        self.condition(gpu).map_or(Some(true), |(test, taken)| {
+            Some((test.evaluate_with(user, fetch)? != 0) == *taken)
+        })
+    }
+
+    pub fn pending_selectors(
+        &self, user: &[u32], gpu: bool, mut fetch: impl FnMut(RawSelectorInput) -> Option<u32>,
+    ) -> Option<Vec<RawSelectorInput>> {
+        match self.is_used_with(user, gpu, &mut fetch) {
+            Some(false) => Some(Vec::new()),
+            Some(true) => Some(self.index.ready_raw_inputs(user, fetch)),
+            None => {
+                let pending = self.condition(gpu)?.0.ready_raw_inputs(user, fetch);
+                (!pending.is_empty()).then_some(pending)
+            }
+        }
+    }
+
+    pub fn uses_constant_selector(&self, gpu: bool) -> bool {
+        self.index.uses_constant_selector()
+            || self.condition(gpu).is_some_and(|(test, _)| test.uses_constant_selector())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeapIndex(pub(super) Vec<IndexOp>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum IndexOp {
+    Constant(u32),
+    User(u32),
+    Add,
+    Mul,
+    Shl,
+    LShr,
+    And,
+    Or,
+    UMin,
+    UMax,
+    Eq,
+    Ne,
+    ULt,
+    UGe,
+    ULe,
+    UGt,
+    SLt,
+    SGe,
+    SLe,
+    SGt,
+    RawDword {
+        descriptor: Box<HeapIndex>, byte_offset: Box<HeapIndex>, constant: bool,
+        guard: Option<(Box<HeapIndex>, bool)>,
+    },
+    Choice { test: Box<HeapIndex>, yes: Box<HeapIndex>, no: Box<HeapIndex> },
+    /// An edge can be excluded only if every proven value takes the other edge.
+    MayTake { test: Box<HeapIndex>, taken: bool },
+    /// An unresolved operand may only occur on an unreachable branch.
+    Unproven,
+    VaryingBits(u32),
+    VaryingRange(u32),
+    RasterField(u16),
+    Exclude(u32),
+    Below,
+    Alternatives,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawSelectorInput {
+    pub descriptor_index: u32,
+    pub byte_offset: u32,
+    pub constant: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IndexDependency {
+    Static,
+    RootData,
+    GpuUniform,
+    BoundedVarying,
+}
+
+impl HeapIndex {
+    pub(super) fn needs_narrowing(&self, limit: u32) -> bool {
+        self.0.iter().any(|op| match op {
+            IndexOp::VaryingBits(bits) => 1u32.checked_shl(bits.count_ones()).is_none_or(|count| count > limit),
+            IndexOp::VaryingRange(last) => *last >= limit,
+            IndexOp::RasterField(count) => u32::from(*count) > limit,
+            IndexOp::RawDword { byte_offset, .. } => byte_offset.needs_narrowing(64),
+            IndexOp::Choice { yes, no, .. } => yes.needs_narrowing(limit) || no.needs_narrowing(limit),
+            _ => false,
+        })
+    }
+
+    fn selector_rounds(&self) -> usize {
+        self.0.iter().filter_map(|op| match op {
+            IndexOp::RawDword { descriptor, byte_offset, guard, .. } =>
+                Some(1 + descriptor.selector_rounds().max(byte_offset.selector_rounds())
+                    + guard.as_ref().map_or(0, |(test, _)| test.selector_rounds())),
+            IndexOp::Choice { test, yes, no } => Some(test.selector_rounds() + yes.selector_rounds().max(no.selector_rounds())),
+            IndexOp::MayTake { test, .. } => Some(test.selector_rounds()),
+            _ => None,
+        }).max().unwrap_or(0)
+    }
+
+    pub fn uses_constant_selector(&self) -> bool {
+        self.0.iter().any(|op| match op {
+            IndexOp::RawDword { descriptor, byte_offset, constant, guard } =>
+                *constant || descriptor.uses_constant_selector() || byte_offset.uses_constant_selector()
+                    || guard.as_ref().is_some_and(|(test, _)| test.uses_constant_selector()),
+            IndexOp::Choice { test, yes, no } => [test, yes, no].iter().any(|term| term.uses_constant_selector()),
+            IndexOp::MayTake { test, .. } => test.uses_constant_selector(),
+            _ => false,
+        })
+    }
+
+    pub(super) fn affine_table_entry(&self) -> Option<(u32, u32)> {
+        use IndexOp::*;
+        let [User(word), rest @ ..] = self.0.as_slice() else { return None };
+        let (offset, rest) = match rest {
+            [Constant(bytes), Add, rest @ ..] if bytes.is_multiple_of(32) => (bytes / 32, rest),
+            _ => (0, rest),
+        };
+        match rest {
+            [Constant(5), LShr] => Some((*word, offset)),
+            [Constant(5), LShr, Constant(limit), UMin]
+                if *limit == super::view_heap_limit() => Some((*word, offset)),
+            _ => None,
+        }
+    }
+
+    pub fn dependency(&self) -> IndexDependency {
+        self.0.iter().map(|op| match op {
+            IndexOp::User(_) => IndexDependency::RootData,
+            IndexOp::RawDword { guard: Some(_), .. } => IndexDependency::BoundedVarying,
+            IndexOp::RawDword { byte_offset, .. } => IndexDependency::GpuUniform.max(byte_offset.dependency()),
+            IndexOp::Choice { test, yes, no } => test.dependency().max(yes.dependency()).max(no.dependency()),
+            IndexOp::MayTake { .. } => IndexDependency::GpuUniform,
+            IndexOp::VaryingBits(_) | IndexOp::VaryingRange(_) | IndexOp::RasterField(_) | IndexOp::Exclude(_)
+                | IndexOp::Below | IndexOp::Alternatives
+                | IndexOp::Unproven => IndexDependency::BoundedVarying,
+            _ => IndexDependency::Static,
+        }).max().unwrap_or(IndexDependency::Static)
+    }
+
+    /// Evaluate with the actual words bound to user-data CB0 for this draw.
+    /// Raw-twin indices include the twin bit when the shader sets it.
+    pub fn evaluate(&self, user: &[u32]) -> Option<u32> {
+        self.evaluate_with(user, |_| None)
+    }
+
+    /// Fetch draw-uniform selectors from the same raw buffer bytes the
+    /// original shader will see. An unavailable snapshot is not a value.
+    pub fn evaluate_with(&self, user: &[u32], mut fetch: impl FnMut(RawSelectorInput) -> Option<u32>) -> Option<u32> {
+        self.evaluate_inner(user, &mut fetch)
+    }
+
+    fn evaluate_inner(&self, user: &[u32], fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>) -> Option<u32> {
+        let mut stack = [0u32; 32];
+        let mut len = 0usize;
+        for op in &self.0 {
+            let value = match op {
+                IndexOp::Constant(n) => *n,
+                IndexOp::User(n) => *user.get(*n as usize)?,
+                IndexOp::RawDword { descriptor, byte_offset, constant, guard } => {
+                    if let Some((test, taken)) = guard && (test.evaluate_inner(user, fetch)? != 0) != *taken {
+                        return None;
+                    }
+                    let descriptor_index = descriptor.evaluate_inner(user, fetch)?;
+                    let byte_offset = byte_offset.evaluate_inner(user, fetch)?;
+                    fetch(RawSelectorInput { descriptor_index, byte_offset, constant: *constant })?
+                }
+                IndexOp::Choice { test, yes, no } => test.choose(user, fetch, yes, no)?.evaluate_inner(user, fetch)?,
+                IndexOp::MayTake { test, taken } => u32::from(test.may_take(*taken, user, fetch)?),
+                IndexOp::VaryingBits(_) | IndexOp::VaryingRange(_) | IndexOp::RasterField(_) | IndexOp::Exclude(_)
+                    | IndexOp::Below | IndexOp::Alternatives
+                    | IndexOp::Unproven => return None,
+                other => {
+                    len = len.checked_sub(2)?;
+                    let &[a, b] = stack.get(len..len + 2)? else { return None };
+                    other.binary(a, b)?
+                }
+            };
+            *stack.get_mut(len)? = value;
+            len += 1;
+        }
+        (len == 1).then_some(stack[0])
+    }
+
+    /// Enumerate a conservative finite domain for lane-varying reads. A
+    /// dynamic operation that exceeds the caller's budget still needs
+    /// another resolution path. No selector value is substituted.
+    pub fn bounded_candidates(&self, user: &[u32], limit: usize) -> Option<Vec<u32>> {
+        self.bounded_candidates_with(user, limit, |_| None)
+    }
+
+    /// Keep a uniform GPU load as a singleton in the finite lane domain.
+    /// A lane-varying address within the load still has no uniform value.
+    pub fn bounded_candidates_with(
+        &self, user: &[u32], limit: usize, mut fetch: impl FnMut(RawSelectorInput) -> Option<u32>,
+    ) -> Option<Vec<u32>> {
+        self.candidates(user, limit, &mut fetch)
+    }
+
+    fn candidates(
+        &self, user: &[u32], limit: usize, fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>,
+    ) -> Option<Vec<u32>> {
+        let mut stack: Vec<Vec<u32>> = Vec::new();
+        for op in &self.0 {
+            let values = match op {
+                IndexOp::Constant(n) => vec![*n],
+                IndexOp::User(n) => vec![*user.get(*n as usize)?],
+                IndexOp::RawDword { descriptor, byte_offset, constant, guard } => {
+                    if let Some((test, taken)) = guard && (test.evaluate_inner(user, fetch)? != 0) != *taken {
+                        stack.push(Vec::new());
+                        continue;
+                    }
+                    let descriptor_index = descriptor.evaluate_inner(user, fetch)?;
+                    let mut values = byte_offset.selector_offsets(user, fetch)?.into_iter().map(|byte_offset|
+                        fetch(RawSelectorInput { descriptor_index, byte_offset, constant: *constant }))
+                        .collect::<Option<Vec<_>>>()?;
+                    values.sort_unstable();
+                    values.dedup();
+                    values
+                }
+                IndexOp::Choice { test, yes, no } => {
+                    let (zero, nonzero) = test.possible_edges(user, fetch)?;
+                    let mut values = if zero { no.candidates(user, limit, fetch)? } else { Vec::new() };
+                    if nonzero {
+                        values.extend(yes.candidates(user, limit, fetch)?);
+                        values.sort_unstable();
+                        values.dedup();
+                    }
+                    values
+                }
+                IndexOp::MayTake { test, taken } => vec![u32::from(test.may_take(*taken, user, fetch)?)],
+                IndexOp::Unproven => return None,
+                IndexOp::VaryingBits(mask) => {
+                    if 1usize.checked_shl(mask.count_ones())? > limit { return None }
+                    let mut values = vec![0];
+                    let mut bits = *mask;
+                    while bits != 0 {
+                        let bit = 1 << bits.trailing_zeros();
+                        let len = values.len();
+                        values.extend_from_within(..);
+                        for item in &mut values[len..] { *item |= bit }
+                        bits &= !bit;
+                    }
+                    values
+                }
+                IndexOp::VaryingRange(last) => {
+                    if u64::from(*last) >= limit as u64 { return None }
+                    (0..=*last).collect()
+                }
+                IndexOp::RasterField(count) => {
+                    if usize::from(*count) > limit { return None }
+                    (0..u32::from(*count)).collect()
+                }
+                IndexOp::Exclude(excluded) => {
+                    let mut values = stack.pop()?;
+                    values.retain(|value| value != excluded);
+                    values
+                }
+                IndexOp::Below => {
+                    let bounds = stack.pop()?;
+                    let end = bounds.into_iter().max()?;
+                    if u64::from(end) > limit as u64 { return None }
+                    (0..end).collect()
+                }
+                IndexOp::Alternatives => {
+                    let rhs = stack.pop()?;
+                    let mut lhs = stack.pop()?;
+                    lhs.extend(rhs);
+                    lhs.sort_unstable();
+                    lhs.dedup();
+                    lhs
+                }
+                other => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    if lhs.len().checked_mul(rhs.len())? > limit { return None }
+                    let mut values = Vec::new();
+                    for a in lhs {
+                        for &b in &rhs { values.push(other.binary(a, b)?) }
+                    }
+                    values.sort_unstable();
+                    values.dedup();
+                    values
+                }
+            };
+            if values.len() > limit { return None }
+            stack.push(values);
+        }
+        stack.pop()
+    }
+
+    fn selector_offsets(
+        &self, user: &[u32], fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>,
+    ) -> Option<Vec<u32>> {
+        if self.dependency() == IndexDependency::BoundedVarying {
+            self.has_offset_bound().then(|| self.candidates(user, self.raster_field_size().max(64), fetch)).flatten()
+        } else {
+            self.evaluate_inner(user, fetch).map(|offset| vec![offset])
+        }
+    }
+
+    pub(super) fn raster_field_size(&self) -> usize {
+        self.0.iter().map(|op| match op {
+            IndexOp::RasterField(count) => usize::from(*count),
+            IndexOp::RawDword { byte_offset, .. } => byte_offset.raster_field_size(),
+            IndexOp::Choice { yes, no, .. } => yes.raster_field_size().max(no.raster_field_size()),
+            _ => 0,
+        }).max().unwrap_or(0)
+    }
+
+    pub(super) fn has_offset_bound(&self) -> bool {
+        self.0.iter().any(|op| match op {
+            IndexOp::Below | IndexOp::RasterField(_) => true,
+            IndexOp::RawDword { byte_offset, .. } => byte_offset.raster_field_size() != 0,
+            IndexOp::Choice { yes, no, .. } => [yes, no].into_iter().all(|arm|
+                arm.dependency() <= IndexDependency::GpuUniform || arm.has_offset_bound()),
+            _ => false,
+        })
+    }
+
+    fn choose<'a>(
+        &self, user: &[u32], fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>,
+        yes: &'a Self, no: &'a Self,
+    ) -> Option<&'a Self> {
+        Some(if self.evaluate_inner(user, fetch)? == 0 { no } else { yes })
+    }
+
+    fn may_take(&self, taken: bool, user: &[u32], fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>) -> Option<bool> {
+        if let Some((zero, nonzero)) = self.possible_edges(user, fetch) {
+            return Some(if taken { nonzero } else { zero });
+        }
+        // An edge remains possible unless the proof excludes it. Wait for
+        // available GPU operands before deciding that the domain is unknown.
+        let mut pending = Vec::new();
+        self.collect_ready_inputs(user, fetch, &mut pending);
+        pending.is_empty().then_some(true)
+    }
+
+    fn possible_edges(
+        &self, user: &[u32], fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>,
+    ) -> Option<(bool, bool)> {
+        if self.dependency() <= IndexDependency::GpuUniform {
+            let value = self.evaluate_inner(user, fetch)?;
+            return Some((value == 0, value != 0));
+        }
+        let values = self.candidates(user, self.raster_field_size().max(64), fetch)?;
+        Some((values.contains(&0), values.into_iter().any(|value| value != 0)))
+    }
+
+    /// Return the next required GPU words using already captured inputs.
+    /// A dependent address becomes available only after its producer is read.
+    pub fn ready_raw_inputs(&self, user: &[u32], mut fetch: impl FnMut(RawSelectorInput) -> Option<u32>) -> Vec<RawSelectorInput> {
+        let mut pending = Vec::new();
+        self.collect_ready_inputs(user, &mut fetch, &mut pending);
+        pending
+    }
+
+    fn collect_ready_inputs(
+        &self, user: &[u32], fetch: &mut dyn FnMut(RawSelectorInput) -> Option<u32>,
+        pending: &mut Vec<RawSelectorInput>,
+    ) {
+        for op in &self.0 {
+            if let IndexOp::Choice { test, yes, no } = op {
+                if let Some((zero, nonzero)) = test.possible_edges(user, fetch) {
+                    if zero { no.collect_ready_inputs(user, fetch, pending); }
+                    if nonzero { yes.collect_ready_inputs(user, fetch, pending); }
+                } else {
+                    test.collect_ready_inputs(user, fetch, pending);
+                }
+                continue;
+            }
+            if let IndexOp::MayTake { test, .. } = op {
+                test.collect_ready_inputs(user, fetch, pending);
+                continue;
+            }
+            let IndexOp::RawDword { descriptor, byte_offset, constant, guard } = op else { continue };
+            if let Some((test, taken)) = guard {
+                match test.evaluate_inner(user, fetch) {
+                    Some(value) if (value != 0) == *taken => {}
+                    Some(_) => continue,
+                    None => {
+                        test.collect_ready_inputs(user, fetch, pending);
+                        continue;
+                    }
+                }
+            }
+            match (descriptor.evaluate_inner(user, fetch), byte_offset.selector_offsets(user, fetch)) {
+                (Some(descriptor_index), Some(offsets)) => {
+                    for byte_offset in offsets {
+                        let input = RawSelectorInput { descriptor_index, byte_offset, constant: *constant };
+                        if fetch(input).is_none() && !pending.contains(&input) { pending.push(input) }
+                    }
+                }
+                (index, offset) => {
+                    if index.is_none() { descriptor.collect_ready_inputs(user, fetch, pending) }
+                    if offset.is_none() { byte_offset.collect_ready_inputs(user, fetch, pending) }
+                }
+            }
+        }
+    }
+}
+
+impl IndexOp {
+    fn binary(&self, a: u32, b: u32) -> Option<u32> {
+        Some(match self {
+            Self::Add => a.wrapping_add(b),
+            Self::Mul => a.wrapping_mul(b),
+            Self::Shl => a.checked_shl(b)?,
+            Self::LShr => a.checked_shr(b)?,
+            Self::And => a & b,
+            Self::Or => a | b,
+            Self::UMin => a.min(b),
+            Self::UMax => a.max(b),
+            Self::Eq => u32::from(a == b),
+            Self::Ne => u32::from(a != b),
+            Self::ULt => u32::from(a < b),
+            Self::UGe => u32::from(a >= b),
+            Self::ULe => u32::from(a <= b),
+            Self::UGt => u32::from(a > b),
+            Self::SLt => u32::from((a as i32) < b as i32),
+            Self::SGe => u32::from((a as i32) >= b as i32),
+            Self::SLe => u32::from((a as i32) <= b as i32),
+            Self::SGt => u32::from((a as i32) > b as i32),
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selector_branch_keeps_only_reachable_gpu_dependencies() {
+    let word = |descriptor_index| HeapIndex(vec![IndexOp::RawDword {
+        descriptor: Box::new(HeapIndex(vec![IndexOp::Constant(descriptor_index)])),
+        byte_offset: Box::new(HeapIndex(vec![IndexOp::Constant(0)])),
+        constant: false, guard: None,
+    }]);
+    let input = |descriptor_index| RawSelectorInput { descriptor_index, byte_offset: 0, constant: false };
+    let choice = HeapIndex(vec![IndexOp::Choice {
+        test: Box::new(word(5)), yes: Box::new(word(6)), no: Box::new(word(7)),
+    }]);
+    assert_eq!(choice.ready_raw_inputs(&[], |_| None), vec![input(5)]);
+    assert_eq!(choice.ready_raw_inputs(&[], |key| (key == input(5)).then_some(1)), vec![input(6)]);
+    assert_eq!(choice.ready_raw_inputs(&[], |key| (key == input(5)).then_some(0)), vec![input(7)]);
+    let mut test = word(5);
+    test.0.extend([IndexOp::VaryingBits(1), IndexOp::And]);
+    let partial = HeapIndex(vec![IndexOp::Choice {
+        test: Box::new(test), yes: Box::new(HeapIndex(vec![IndexOp::Unproven])), no: Box::new(word(7)),
+    }]);
+    let value = |test| move |key: RawSelectorInput| match key.descriptor_index {
+        5 => Some(test),
+        7 => Some(19),
+        _ => None,
+    };
+    assert_eq!(partial.bounded_candidates_with(&[], 64, value(0)), Some(vec![19]));
+    assert_eq!(partial.bounded_candidates_with(&[], 64, value(1)), None);
+    let guard = HeapIndex(vec![IndexOp::MayTake { test: Box::new(partial), taken: false }]);
+    assert_eq!(guard.evaluate_with(&[], |_| None), None);
+    assert_eq!(guard.evaluate_with(&[], value(0)), Some(0));
+    assert_eq!(guard.evaluate_with(&[], value(1)), Some(1));
+
+    let possible = |a, b| HeapIndex(vec![IndexOp::MayTake {
+        test: Box::new(HeapIndex(vec![IndexOp::Constant(a), IndexOp::Constant(b), IndexOp::Alternatives])),
+        taken: true,
+    }]);
+    assert_eq!(possible(0, 0).evaluate(&[]), Some(0));
+    assert_eq!(possible(0, 1).evaluate(&[]), Some(1));
+    let pixel_gate = |known| HeapIndex(vec![IndexOp::MayTake {
+        test: Box::new(HeapIndex(vec![IndexOp::Constant(known), IndexOp::VaryingBits(1), IndexOp::And])),
+        taken: true,
+    }]);
+    assert_eq!(pixel_gate(0).evaluate(&[]), Some(0));
+    assert_eq!(pixel_gate(1).evaluate(&[]), Some(1));
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_raw_selector_never_reads_the_negative_record() {
+    let constant = |value| Box::new(HeapIndex(vec![IndexOp::Constant(value)]));
+    let record = IndexOp::RawDword { descriptor: constant(12), byte_offset: constant(4), constant: false, guard: None };
+    let key = HeapIndex(vec![IndexOp::RawDword {
+        descriptor: constant(24),
+        byte_offset: Box::new(HeapIndex(vec![record.clone(), IndexOp::Constant(100), IndexOp::Mul])),
+        constant: false,
+        guard: Some((Box::new(HeapIndex(vec![record, IndexOp::Constant(0), IndexOp::SGe])), true)),
+    }]);
+    let first = RawSelectorInput { descriptor_index: 12, byte_offset: 4, constant: false };
+    let second = RawSelectorInput { descriptor_index: 24, byte_offset: 900, constant: false };
+    assert_eq!(key.ready_raw_inputs(&[], |_| None), vec![first]);
+    let inactive = |input| (input == first).then_some(u32::MAX);
+    assert!(key.ready_raw_inputs(&[], inactive).is_empty());
+    assert_eq!(key.bounded_candidates_with(&[], 64, inactive), Some(Vec::new()));
+    assert_eq!(key.ready_raw_inputs(&[], |input| (input == first).then_some(9)), vec![second]);
+    assert_eq!(key.bounded_candidates_with(&[], 64, |input| {
+        if input == first { Some(9) } else { (input == second).then_some(39) }
+    }), Some(vec![39]));
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_domain_uses_dependent_uniform_words_without_admitting_varying_addresses() {
+    let constant = |value| Box::new(HeapIndex(vec![IndexOp::Constant(value)]));
+    let first = IndexOp::RawDword { descriptor: constant(12), byte_offset: constant(4), constant: false, guard: None };
+    let second = IndexOp::RawDword {
+        descriptor: constant(15),
+        byte_offset: Box::new(HeapIndex(vec![first, IndexOp::Constant(4), IndexOp::Mul])),
+        constant: false, guard: None,
+    };
+    let index = HeapIndex(vec![second, IndexOp::VaryingBits(3), IndexOp::Add]);
+    let raw = |descriptor_index, byte_offset| RawSelectorInput { descriptor_index, byte_offset, constant: false };
+    let first = raw(12, 4);
+    let second = raw(15, 20);
+    let fetch = |input| match input {
+        input if input == first => Some(5),
+        input if input == second => Some(100),
+        _ => None,
+    };
+    assert_eq!(index.dependency(), IndexDependency::BoundedVarying);
+    assert_eq!(index.ready_raw_inputs(&[], |_| None), vec![first]);
+    assert_eq!(index.ready_raw_inputs(&[], |input| (input == first).then_some(5)), vec![second]);
+    assert!(index.ready_raw_inputs(&[], fetch).is_empty());
+    assert_eq!(index.bounded_candidates_with(&[], 4, fetch), Some(vec![100, 101, 102, 103]));
+    assert_eq!(index.bounded_candidates_with(&[], 3, fetch), None);
+    assert_eq!(index.bounded_candidates_with(&[], 4, |_| None), None);
+    let unsupported = HeapIndex(vec![IndexOp::RawDword {
+        descriptor: constant(15),
+        byte_offset: Box::new(HeapIndex(vec![IndexOp::VaryingBits(4)])),
+        constant: false, guard: None,
+    }]);
+    assert_eq!(unsupported.bounded_candidates_with(&[], 64, |_| Some(1)), None);
+
+    let address = HeapIndex(vec![IndexOp::RawDword {
+        descriptor: constant(15),
+        byte_offset: Box::new(HeapIndex(vec![IndexOp::Choice {
+            test: Box::new(HeapIndex(vec![IndexOp::VaryingBits(1)])),
+            yes: constant(20),
+            no: constant(24),
+        }])),
+        constant: false,
+        guard: None,
+    }]);
+    let other = raw(15, 24);
+    assert_eq!(address.ready_raw_inputs(&[], |_| None), vec![second, other]);
+    assert_eq!(address.bounded_candidates_with(&[], 64, |input| match input.byte_offset {
+        20 => Some(12),
+        24 => Some(19),
+        _ => None,
+    }), Some(vec![12, 19]));
+}
+
+#[cfg(test)]
+#[test]
+fn packed_raster_selector_preserves_its_record_count_through_a_second_load() {
+    let constant = |value| Box::new(HeapIndex(vec![IndexOp::Constant(value)]));
+    let field = IndexOp::RawDword {
+        descriptor: constant(7),
+        byte_offset: Box::new(HeapIndex(vec![IndexOp::RasterField(256), IndexOp::Constant(16), IndexOp::Mul])),
+        constant: false,
+        guard: None,
+    };
+    let index = HeapIndex(vec![IndexOp::RawDword {
+        descriptor: constant(8),
+        byte_offset: Box::new(HeapIndex(vec![field, IndexOp::Exclude(0), IndexOp::Constant(64), IndexOp::Mul])),
+        constant: false,
+        guard: None,
+    }]);
+    let first = index.ready_raw_inputs(&[], |_| None);
+    assert_eq!(first.len(), 256);
+    assert_eq!(first.last().map(|input| input.byte_offset), Some(255 * 16));
+    let fetch_first = |input: RawSelectorInput| (input.descriptor_index == 7).then_some(input.byte_offset / 16);
+    let second = index.ready_raw_inputs(&[], fetch_first);
+    assert_eq!(second.len(), 255);
+    assert_eq!(second.first().map(|input| input.byte_offset), Some(64));
+    assert_eq!(second.last().map(|input| input.byte_offset), Some(255 * 64));
+    assert_eq!(index.bounded_candidates_with(&[], 256, |input| {
+        fetch_first(input).or_else(|| (input.descriptor_index == 8).then_some(90))
+    }), Some(vec![90]));
+}
+
+struct Capture {
+    gpu_bounds: bool,
+    expected: Vec<u8>,
+    reads: Option<Vec<HeapRead>>,
+    linked: Vec<OutputBound>,
+    output_bounds: Option<Vec<OutputBound>>,
+}
+
+/// Unsigned flat varying bounded by the actual raster producer's DXIL.
+#[derive(Debug)]
+pub struct OutputBound {
+    pub(super) name: String,
+    pub(super) semantic: u32,
+    pub(super) component: u8,
+    pub(super) last: Option<u32>,
+    pub(super) fields: Vec<(u32, HeapIndex)>,
+    pub(super) user: Vec<super::UserData>,
+}
+
+impl OutputBound {
+    /// Keep a numeric bound when the draw could write the selector's source.
+    pub fn without_selector_reads(mut self) -> Option<Self> {
+        self.fields.clear();
+        self.last.map(|_| self)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RasterBounds {
+    pub(super) upper: std::collections::HashMap<(u32, u8), u32>,
+    pub(super) fields: std::collections::HashMap<(u32, u8, u32), HeapIndex>,
+}
+
+impl HeapIndex {
+    fn remap_user(&mut self, from: &[super::UserData], to: &[super::UserData]) -> Option<()> {
+        for op in &mut self.0 {
+            match op {
+                IndexOp::User(index) => {
+                    let source = from.iter().find(|word| word.index == *index)?;
+                    *index = to.iter().find(|word| (word.slot, word.root, word.dword)
+                        == (source.slot, source.root, source.dword))?.index;
+                }
+                IndexOp::RawDword { descriptor, byte_offset, guard, .. } => {
+                    descriptor.remap_user(from, to)?;
+                    byte_offset.remap_user(from, to)?;
+                    if let Some((test, _)) = guard { test.remap_user(from, to)?; }
+                }
+                IndexOp::Choice { test, yes, no } => {
+                    test.remap_user(from, to)?;
+                    yes.remap_user(from, to)?;
+                    no.remap_user(from, to)?;
+                }
+                IndexOp::MayTake { test, .. } => test.remap_user(from, to)?,
+                _ => {}
+            }
+        }
+        Some(())
+    }
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+fn bitcode(dxil: &[u8]) -> Option<&[u8]> {
+    let container = Container::parse(dxil).ok()?;
+    let program = DxilProgram::parse(container.part(FourCC::DXIL)?.data).ok()?;
+    Some(program.bitcode)
+}
+
+/// Uses resource heap indexing independently of the synthetic stride SRV.
+pub fn uses_resource_heap(host: &HostShader) -> Option<bool> {
+    let container = Container::parse(&host.dxil).ok()?;
+    let features = u64::from_le_bytes(container.part(FourCC::SFI0)?.data.try_into().ok()?);
+    Some(features & 0x200_0000 != 0)
+}
+
+/// Prove all direct reads from the resource heap of this host shader. On a
+/// cached shader we recover the emitter IR once and check that it produces
+/// identical bitcode. No proof is stored in the DXIL or the shader cache.
+pub fn prove(container: &[u8], host: &HostShader) -> Option<Vec<HeapRead>> {
+    prove_with_bounds(container, host, false)
+}
+
+/// Include GPU-uniform branch conditions and the read offsets they bound.
+pub fn prove_with_bounds(container: &[u8], host: &HostShader, gpu_bounds: bool) -> Option<Vec<HeapRead>> {
+    prove_linked(container, host, gpu_bounds, Vec::new())
+}
+
+pub fn prove_linked(
+    container: &[u8], host: &HostShader, gpu_bounds: bool, mut linked: Vec<OutputBound>,
+) -> Option<Vec<HeapRead>> {
+    if host.root_srvs.contains(&super::SLOT_MEMORY) {
+        return None;
+    }
+    for bound in &mut linked {
+        bound.fields.retain_mut(|(_, field)| field.remap_user(&bound.user, &host.user_data).is_some());
+    }
+    capture(container, host, gpu_bounds, linked, false)?.reads
+}
+
+pub fn raster_output_bounds(container: &[u8], host: &HostShader) -> Option<Vec<OutputBound>> {
+    if !matches!(host.stage, super::HwStage::Vs | super::HwStage::Ms) { return None }
+    let mut bounds = capture(container, host, true, Vec::new(), true)?.output_bounds?;
+    for bound in &mut bounds { bound.user.clone_from(&host.user_data); }
+    Some(bounds)
+}
+
+fn capture(
+    container: &[u8], host: &HostShader, gpu_bounds: bool, linked: Vec<OutputBound>, output: bool,
+) -> Option<Capture> {
+    let code = bitcode(&host.dxil)?;
+    CAPTURE.with(|capture| {
+        struct Clear<'a>(&'a RefCell<Option<Capture>>);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+        if capture.borrow().is_some() {
+            return None;
+        }
+        let _clear = Clear(capture);
+        capture.replace(Some(Capture {
+            gpu_bounds, expected: code.to_vec(), reads: None, linked, output_bounds: output.then(Vec::new),
+        }));
+        let rebuilt = super::translate(container).ok()?;
+        if bitcode(&rebuilt.dxil)? != code || rebuilt.user_data != host.user_data {
+            return None;
+        }
+        capture.borrow_mut().take()
+    })
+}
+
+pub(super) fn note(
+    module: &super::bitcode::Module, bitcode: &[u8],
+    inputs: &[super::container::SigElement], outputs: &[super::container::SigElement],
+) {
+    CAPTURE.with(|slot| {
+        if let Some(capture) = slot.borrow_mut().as_mut()
+            && bitcode == capture.expected
+        {
+            if let Some(bounds) = &mut capture.output_bounds {
+                *bounds = module.raster_output_bounds(outputs);
+            } else {
+                let mut raster = RasterBounds::default();
+                for (id, input) in inputs.iter().enumerate().filter(|(_, s)| s.kind == 0 && s.comp == 5 && s.interp == 1) {
+                    for bound in &capture.linked {
+                        if input.index == bound.semantic && input.name.eq_ignore_ascii_case(&bound.name)
+                            && bound.component < input.cols
+                        {
+                            if let Some(last) = bound.last { raster.upper.insert((id as u32, bound.component), last); }
+                            for (shift, field) in &bound.fields {
+                                raster.fields.insert((id as u32, bound.component, *shift), field.clone());
+                            }
+                        }
+                    }
+                }
+                capture.reads = module.linked_bindless_reads(capture.gpu_bounds, &raster);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "archived mesh container in XORCIST_ARCHIVED_COMPUTE_FIXTURE"]
+fn archived_mesh_proves_all_heap_reads_from_two_root_words() {
+    let path = std::env::var_os("XORCIST_ARCHIVED_COMPUTE_FIXTURE").expect("archive directory");
+    let guest = std::fs::read(std::path::Path::new(&path).join("4c8d9b5bcc24f746.bin"))
+        .expect("archived mesh shader");
+    assert_eq!(&blake3::hash(&guest).to_hex()[..16], "4c8d9b5bcc24f746");
+    let was = super::shader::RAW_VIEWS_HERE.replace(Some(1 << 21));
+    let host = super::translate(&guest).expect("translated mesh shader");
+    let reads = prove(&guest, &host);
+    super::shader::RAW_VIEWS_HERE.set(was);
+    let reads = reads.expect("complete bounded heap reads");
+    let mut user = vec![0; host.user_data_dwords() as usize];
+    user[9] = 320;
+    for (command, absolute_branch) in [(0, false), (0x1000_0237, true)] {
+        user[13] = command;
+        let mut actual = Vec::new();
+        for read in &reads {
+            if read.is_used(&user).expect("draw uniform condition") {
+                actual.push((read.index.evaluate(&user).expect("heap index"), read.kind));
+            }
+        }
+        actual.sort_by_key(|r| r.0);
+        actual.dedup();
+        let mut expected = vec![(15, HeapReadKind::Constant), ((1 << 21) | 12, HeapReadKind::Raw),
+            ((1 << 21) | 14, HeapReadKind::Raw)];
+        if absolute_branch {
+            expected.insert(1, (0x237, HeapReadKind::Typed(TypedComponent::FromView)));
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "archived mesh and pixel containers in XORCIST_ARCHIVED_COMPUTE_FIXTURE"]
+fn archived_graphics_retains_sources_for_gpu_selected_textures() {
+    let path = std::env::var_os("XORCIST_ARCHIVED_COMPUTE_FIXTURE").expect("archive directory");
+    for (hash, sparse) in [("b7a81f5b96f4ca93", false), ("43e24028d4a1faef", true)] {
+        let guest = std::fs::read(std::path::Path::new(&path).join(format!("{hash}.cdxil")))
+            .expect("archived shader");
+        assert_eq!(&blake3::hash(&guest).to_hex()[..16], hash);
+        let was = super::shader::RAW_VIEWS_HERE.replace(Some(1 << 21));
+        let host = super::translate(&guest).expect("translated shader");
+        let reads = prove(&guest, &host);
+        super::shader::RAW_VIEWS_HERE.set(was);
+        let reads = reads.expect("uniform graphics selector proof");
+        let mut user = vec![0; host.user_data_dwords() as usize];
+        user[8] = 320;
+        user[14] = 64;
+        let mut inputs: Vec<_> = reads.iter().flat_map(|read| read.index.ready_raw_inputs(&user, |_| None)).collect();
+        inputs.sort_by_key(|input| input.byte_offset);
+        inputs.dedup();
+        let source = (1 << 21) | 96;
+        assert!(reads.iter().any(|read| read.kind == HeapReadKind::Raw && read.index.evaluate(&user) == Some(source)));
+        assert_eq!(host.root_srvs.contains(&super::SLOT_SPARSE_TEXTURES), sparse);
+        assert_eq!(reads.iter().any(|read| read.sparse), sparse);
+        let offsets: &[u32] = if sparse { &[64, 68, 76, 80, 84] } else { &[72] };
+        assert_eq!(inputs, offsets.iter().map(|&byte_offset| RawSelectorInput {
+            descriptor_index: source, byte_offset, constant: false,
+        }).collect::<Vec<_>>(), "{hash}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "archived pixel container in XORCIST_ARCHIVED_COMPUTE_FIXTURE"]
+fn archived_pixel_proves_gpu_record_offsets_from_the_loop_bounds() {
+    let path = std::env::var_os("XORCIST_ARCHIVED_COMPUTE_FIXTURE").expect("archive directory");
+    let guest = std::fs::read(std::path::Path::new(&path).join("c0a7fe77b1862e10.pixel.cdxil"))
+        .expect("archived pixel shader");
+    let view_limit = super::shader::view_heap_limit();
+    super::shader::set_view_heap_limit(999_999);
+    let was = super::shader::RAW_VIEWS_HERE.replace(Some(0));
+    let host = super::translate(&guest).expect("translated pixel shader");
+    let reads = prove_with_bounds(&guest, &host, true).expect("sparse reads");
+    super::shader::set_view_heap_limit(view_limit);
+    super::shader::RAW_VIEWS_HERE.set(was);
+    let mut user = vec![0; host.user_data_dwords() as usize];
+    user[9] = 128 * 32;
+    let cbv = |input: RawSelectorInput| match (input.descriptor_index, input.byte_offset, input.constant) {
+        (131, 0 | 124, true) => Some(4),
+        (131, 32, true) => Some(32),
+        (131, 120, true) => Some(0),
+        _ => None,
+    };
+    let offsets = reads.iter().filter(|read| read.sparse && read.index.dependency() == IndexDependency::BoundedVarying)
+        .flat_map(|read| {
+            let pending = read.pending_selectors(&user, true, cbv).expect("loop bounds");
+            assert!(!pending.is_empty(), "{read:?}");
+            pending
+        }).map(|word| (word.descriptor_index, word.byte_offset, word.constant))
+        .collect::<std::collections::BTreeSet<_>>();
+    // Both raw selector loads in the archived DXIL use 304 * record + 80.
+    assert_eq!(offsets, [80, 384, 688, 992].map(|byte_offset|
+        (128, byte_offset, false)).into_iter().collect());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "archived mesh and pixel containers in XORCIST_ARCHIVED_COMPUTE_FIXTURE"]
+fn archived_graphics_keeps_dependent_texture_selectors_on_the_gpu() {
+    let path = std::env::var_os("XORCIST_ARCHIVED_COMPUTE_FIXTURE").expect("archive directory");
+    let input = |slot: u32, byte_offset| RawSelectorInput { descriptor_index: (1 << 21) | slot, byte_offset, constant: false };
+    for (hash, sparse) in [("38399c460697b9ae", false), ("68cf7088c42fc83f", true)] {
+        let guest = std::fs::read(std::path::Path::new(&path).join(format!("{hash}.cdxil")))
+            .expect("archived graphics shader");
+        assert_eq!(&blake3::hash(&guest).to_hex()[..16], hash);
+        let was = super::shader::RAW_VIEWS_HERE.replace(Some(1 << 21));
+        let host = super::translate(&guest).expect("translated shader");
+        let reads = prove(&guest, &host);
+        super::shader::RAW_VIEWS_HERE.set(was);
+        let reads = reads.expect("proof for the original graphics shader");
+        let mut user = vec![0; host.user_data_dwords() as usize];
+        user[8] = 320;
+        user[14] = 64;
+        let mut pending: Vec<_> = reads.iter().flat_map(|read| read.index.ready_raw_inputs(&user, |_| None)).collect();
+        pending.sort_by_key(|word| (word.descriptor_index, word.byte_offset));
+        pending.dedup();
+        assert_eq!(host.root_srvs.contains(&super::SLOT_SPARSE_TEXTURES), sparse);
+        assert_eq!(reads.iter().any(|read| read.sparse), sparse);
+        if sparse {
+            assert_eq!(pending, [input(1, 20), input(96, 64), input(96, 68), input(96, 76),
+                input(96, 80), input(96, 84), input(96, 88)]);
+        } else {
+            assert!(pending.contains(&input(96, 72)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "archived vertex container in XORCIST_ARCHIVED_COMPUTE_FIXTURE"]
+fn archived_vertex_bounds_record_offsets_with_the_loop_exit_counter() {
+    let path = std::env::var_os("XORCIST_ARCHIVED_COMPUTE_FIXTURE").expect("archive directory");
+    let guest = std::fs::read(std::path::Path::new(&path).join("4e35b816f2f91d68.vertex.cdxil"))
+        .expect("archived vertex shader");
+    let view_limit = super::shader::view_heap_limit();
+    super::shader::set_view_heap_limit(999_999);
+    let was = super::shader::RAW_VIEWS_HERE.replace(Some(0));
+    let host = super::translate(&guest).expect("translated vertex shader");
+    let reads = prove_with_bounds(&guest, &host, true).expect("sparse reads");
+    super::shader::set_view_heap_limit(view_limit);
+    super::shader::RAW_VIEWS_HERE.set(was);
+    let mut user = vec![0; host.user_data_dwords() as usize];
+    user[8] = 482_748 * 32;
+    let record_count = RawSelectorInput { descriptor_index: 482_776, byte_offset: 0, constant: false };
+    let read = reads.iter().find(|read| read.sparse).expect("record-indexed texture");
+    assert_eq!(read.pending_selectors(&user, true, |_| None), Some(vec![record_count]));
+    let fetch = |input| (input == record_count).then_some(4);
+    let expected = [140, 284, 428, 572].map(|byte_offset|
+        RawSelectorInput { descriptor_index: 482_831, byte_offset, constant: false });
+    assert_eq!(read.pending_selectors(&user, true, fetch), Some(expected.to_vec()));
+}
