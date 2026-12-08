@@ -32,6 +32,7 @@ pub(super) struct SectionRootRead {
     legacy_attachment: Option<Box<[gpu_va::PrivateBacking]>>,
     ledger_private: bool,
     ordinary_aliases: Vec<gpu_va::GpuRead>,
+    deferred_copy: bool,
 }
 
 struct SparseRoot {
@@ -316,8 +317,24 @@ impl SectionRootRead {
         {
             super::fail(format_args!("mapped draw attachment changed backing at {:#x}+{:#x}", self.address, self.bytes));
         }
+        let mapping = crate::watch::changes();
         let current = checked_shader_sections(self.address, self.bytes);
         if current.as_deref() != Some(&self.physical) {
+            // An owned buffer Shadow refreshes at issue. Streaming can
+            // unmap parts of its source after recording. A pure removal
+            // cannot add an alias with the attachments already checked.
+            if self.deferred_copy
+                && mapping.is_multiple_of(2)
+                && let Some(current) = &current
+                && !current.is_empty()
+                && section_runs_only_unmapped(&self.physical, current, |offset, bytes|
+                    crate::inplace::unmapped_shader_gap(self.address + offset, bytes))
+                && mapping == crate::watch::changes()
+            {
+                tracing::trace!(target: "victory_gpu::htile_binding", address = format_args!("{:#x}", self.address),
+                    bytes = self.bytes, "revalidated removed section spans of an owned shader buffer");
+                return;
+            }
             // Ordinary D3D12 textures bind their own storage and populate it
             // at issue. A streaming allocation can commit an unused part of
             // the guest reservation after recording. Keep every observed run
@@ -371,6 +388,35 @@ fn preserves_section_runs(
         }
     }
     true
+}
+
+fn section_runs_only_unmapped(
+    recorded: &[crate::inplace::ShaderSectionRun], current: &[crate::inplace::ShaderSectionRun],
+    unmapped: impl Fn(usize, usize) -> bool,
+) -> bool {
+    if !preserves_section_runs(current, recorded) { return false }
+    recorded.iter().all(|&(start, _, _, bytes)| {
+        let end = start + bytes;
+        let mut cursor = start;
+        for &(next, _, _, len) in current.iter().filter(|&&(at, _, _, _)| (start..end).contains(&at)) {
+            if next > cursor && !unmapped(cursor, next - cursor) { return false }
+            cursor = next + len;
+        }
+        cursor == end || unmapped(cursor, end - cursor)
+    })
+}
+
+#[test]
+fn deferred_section_read_only_accepts_removed_unmapped_bytes() {
+    let fixture = gpu_va::OrdinarySectionFixture::new(1);
+    let runs = crate::inplace::shader_section_runs(fixture.address(0) as usize, 0x10000).unwrap();
+    let section = runs[0].1;
+    let recorded = [(0, section, 0x30000, 0x30000)];
+    let current = [(0, section, 0x30000, 0x10000), (0x20000, section, 0x50000, 0x10000)];
+    assert!(section_runs_only_unmapped(&recorded, &current, |at, len| (at, len) == (0x10000, 0x10000)));
+    assert!(!section_runs_only_unmapped(&recorded, &current, |_, _| false));
+    let replaced = [current[0], (0x20000, section, 0x60000, 0x10000)];
+    assert!(!section_runs_only_unmapped(&recorded, &replaced, |_, _| true));
 }
 
 fn checked_shader_sections(address: usize, bytes: usize) -> Option<Vec<crate::inplace::ShaderSectionRun>> {
@@ -606,7 +652,7 @@ impl HostList {
             .unwrap_or_else(|| {
                 let at = checks.len();
                 checks.push(SectionRootRead { address: address_usize, bytes: bytes_usize, physical,
-                    legacy_attachment: Some(backings), ledger_private: false, ordinary_aliases: Vec::new() });
+                    legacy_attachment: Some(backings), ledger_private: false, ordinary_aliases: Vec::new(), deferred_copy: false });
                 at
             });
         checks[at].retain_ordinary_aliases(attachments.iter());
@@ -957,15 +1003,19 @@ impl HostList {
     }
 
     pub(crate) fn check_stencil_root_read(&self, shadow: &crate::shadow::Shadow, address: u64, bytes: u64) {
-        self.check_stencil_section_read(address, bytes, Some(shadow));
+        self.check_stencil_section_range(address, bytes, Some(shadow), 16, !shadow.in_place());
     }
 
     pub(crate) fn check_stencil_placed_copy(&self, shadow: &crate::shadow::Shadow, address: u64, bytes: u64) {
-        self.check_stencil_section_range(address, bytes, Some(shadow), 1);
+        self.check_stencil_section_range(address, bytes, Some(shadow), 1, false);
+    }
+
+    pub(crate) fn check_stencil_placed_read(&self, shadow: &crate::shadow::Shadow, address: u64, bytes: u64) {
+        self.check_stencil_section_range(address, bytes, Some(shadow), 1, !shadow.in_place());
     }
 
     pub(crate) fn check_stencil_section_read(&self, address: u64, bytes: u64, shadow: Option<&crate::shadow::Shadow>) {
-        self.check_stencil_section_range(address, bytes, shadow, 16);
+        self.check_stencil_section_range(address, bytes, shadow, 16, false);
     }
 
     pub(crate) fn track_sparse_texture(&self, address: u64, bytes: u64) -> bool {
@@ -1028,7 +1078,7 @@ impl HostList {
             let index = plan.stencil_roots.len();
             plan.stencil_roots.push(SectionRootRead {
                 address: at, bytes: len, physical, legacy_attachment: Some(backings), ledger_private,
-                ordinary_aliases: Vec::new(),
+                ordinary_aliases: Vec::new(), deferred_copy: false,
             });
             index
         });
@@ -1054,10 +1104,12 @@ impl HostList {
     }
 
     pub(crate) fn check_stencil_snapshot_read(&self, address: u64, shadow: &crate::shadow::Shadow) {
-        self.check_stencil_section_range(address, 4, shadow.in_place().then_some(shadow), 4);
+        self.check_stencil_section_range(address, 4, shadow.in_place().then_some(shadow), 4, false);
     }
 
-    fn check_stencil_section_range(&self, address: u64, bytes: u64, shadow: Option<&crate::shadow::Shadow>, alignment: u64) {
+    fn check_stencil_section_range(
+        &self, address: u64, bytes: u64, shadow: Option<&crate::shadow::Shadow>, alignment: u64, deferred_copy: bool,
+    ) {
         if !self.checks_stencil_root_reads() {
             return;
         }
@@ -1098,11 +1150,13 @@ impl HostList {
                 super::fail(format_args!("mapped stencil shader read at {address:#x}+{bytes:#x} does not match its Shadow backing"));
             }
         }
-        if !plan.stencil_roots.iter().any(|read| {
+        if let Some(read) = plan.stencil_roots.iter_mut().find(|read| {
             read.address == address_usize && read.bytes == bytes && read.physical == physical
         }) {
+            read.deferred_copy &= deferred_copy;
+        } else {
             plan.stencil_roots.push(SectionRootRead { address: address_usize, bytes, physical,
-                legacy_attachment: None, ledger_private: false, ordinary_aliases: Vec::new() });
+                legacy_attachment: None, ledger_private: false, ordinary_aliases: Vec::new(), deferred_copy });
         }
     }
 

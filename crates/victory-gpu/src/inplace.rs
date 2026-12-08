@@ -1482,6 +1482,14 @@ pub(crate) type ShaderSectionRun = (usize, SectionIdentity, u64, usize);
 /// Neither can alias a section-backed attachment. Other committed mappings
 /// need their physical identity before a shader view can be admitted.
 pub(crate) fn unaliased_shader_gap(at: usize, len: usize) -> bool {
+    shader_gap(at, len, true)
+}
+
+pub(crate) fn unmapped_shader_gap(at: usize, len: usize) -> bool {
+    shader_gap(at, len, false)
+}
+
+fn shader_gap(at: usize, len: usize, allow_private: bool) -> bool {
     let Some(end) = at.checked_add(len) else { return false };
     let mut cursor = at;
     while cursor < end {
@@ -1491,7 +1499,7 @@ pub(crate) fn unaliased_shader_gap(at: usize, len: usize) -> bool {
         let base = info.BaseAddress as usize;
         let Some(next) = base.checked_add(info.RegionSize) else { return false };
         if queried != size_of_val(&info) || base > cursor || next <= cursor
-            || !(info.Type == mem::MEM_PRIVATE || matches!(info.State, mem::MEM_FREE | mem::MEM_RESERVE))
+            || !(allow_private && info.Type == mem::MEM_PRIVATE || matches!(info.State, mem::MEM_FREE | mem::MEM_RESERVE))
         {
             return false;
         }

@@ -8072,7 +8072,7 @@ impl State {
                         let (shadow, _, _) = crate::descriptor::host::buffer_copy(&view)
                             .filter(|(shadow, _, _)| shadow.left(address) >= bytes)
                             .unwrap_or_else(|| crate::host::fail(format_args!("placed SRV at {address:#x}+{bytes:#x} has no complete Shadow")));
-                        list.check_stencil_placed_copy(&shadow, address, bytes);
+                        list.check_stencil_placed_read(&shadow, address, bytes);
                         shadow.refresh(list, address, bytes);
                         let offset = shadow.offset(address);
                         let needs_alignment = crate::descriptor::host::buffer_srv_needs_alignment(&view, offset)
