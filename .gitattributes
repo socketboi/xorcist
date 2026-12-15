@@ -1,0 +1,6 @@
+# Asset exceptions are listed in docs/asset-policy.md and xtask/src/policy.rs.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+/apps/xorcist/assets/xorcist.ico binary
+/apps/xorcist/assets/xorcist.png binary
