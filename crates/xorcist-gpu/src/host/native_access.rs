@@ -19,15 +19,22 @@ impl Host {
     pub(crate) fn issue_checked_direct_and_snapshot(
         &self, lists: Vec<HostList>, guest: Option<usize>, snapshot_tail: Option<crate::list::Detached>,
     ) -> DirectRetirement {
-        if lists.is_empty() { return DirectRetirement::Ready(lists); }
+        self.issue_direct_segment(lists, guest, snapshot_tail.into_iter().collect(), false)
+    }
+
+    /// Keep each protected invocation and private prefix in its own
+    /// ExecuteCommandLists call. Only reservation and retirement are shared.
+    pub(crate) fn issue_direct_segment(
+        &self, lists: Vec<HostList>, guest: Option<usize>, snapshots: Vec<crate::list::Detached>, ordered: bool,
+    ) -> DirectRetirement {
+        if lists.is_empty() {
+            assert!(snapshots.is_empty());
+            return DirectRetirement::Ready(lists);
+        }
         let source = guest.map_or(DirectQueueSource::Internal, DirectQueueSource::GuestDirect);
-        let mut runs: Vec<_> = lists.iter().collect();
-        let boundary = [runs.len()];
-        let parts = if let Some(snapshot) = &snapshot_tail {
-            // Preserve the D3D12 execution boundary, including resource decay.
-            runs.push(snapshot.host());
-            boundary.as_slice()
-        } else { &[] };
+        let runs: Vec<_> = lists.iter().chain(snapshots.iter().map(crate::list::Detached::host)).collect();
+        let boundaries: Vec<_> = (if ordered { 1 } else { lists.len() }..runs.len()).collect();
+        let parts = boundaries.as_slice();
         #[cfg(feature = "diagnostics")]
         let serial = crate::bindless_snapshot::profile_mode() == Some(true);
         #[cfg(not(feature = "diagnostics"))]
@@ -41,7 +48,7 @@ impl Host {
             .expect("checked Direct always takes a flight on the relay");
         let number = sent.number;
         let (completed, ready) = std::sync::mpsc::channel();
-        self.queue_owned_flight(submitted, sent, Some(CheckedDirect { lists, completed }), snapshot_tail);
+        self.queue_owned_flight(submitted, sent, Some(CheckedDirect { lists, completed }), snapshots);
         DirectRetirement::Waiting { number, lists: ready }
     }
 }
@@ -228,6 +235,53 @@ fn logical_stencil_checks_its_plane_and_metadata_through_cpu_aliases() -> anyhow
     assert!(depth_proof.live().is_some());
     section.write(tile as usize, &[0x24; 4]);
     assert!(depth_proof.live().is_none());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires native D3D12 ordinary XMem"]
+fn draw_peers_keep_exact_private_generations_across_partial_recommit() -> anyhow::Result<()> {
+    use anyhow::Context;
+    crate::console::set(crate::console::Console::SeriesX);
+    let host = super::host().context("native Direct host")?;
+    let page = 4096;
+    let mut allocation = vec![0u8; 5 * page];
+    let base = (allocation.as_mut_ptr() as usize).next_multiple_of(page);
+    let size = 3 * page;
+    let at = base as u64 + 4;
+    let bytes = size as u64 - 8;
+    let section = gpu_va::OrdinarySectionFixture::new(1);
+    let peer = (section.address(0), crate::pagebuf::TILE);
+    let record = |private| -> anyhow::Result<_> {
+        let list = host.new_list()?;
+        assert!(!list.disjoint_legacy_texture_peer((at, bytes), (at + bytes - 1, 4)));
+        assert!(list.disjoint_legacy_texture_peer(peer, (at, bytes)));
+        assert!(list.check_legacy_draw_attachment(at, bytes, std::iter::empty()));
+        let deferred = list.deferred();
+        let [proof] = deferred.recording_native.stencil_roots.as_slice() else {
+            anyhow::bail!("both users must retain the same generation vector")
+        };
+        assert_eq!(proof.ledger_private, private);
+        assert!(proof.validate());
+        proof.legacy_attachment.clone().context("missing private generation vector")
+    };
+    gpu_va::private_xmem_committed(base, size);
+    let full = record(true)?;
+    let middle = base + page;
+    assert!(!gpu_va::private_xmem_free_with(middle, page, false, || false));
+    assert!(gpu_va::private_xmem_matches(at, bytes, &full).is_some());
+    assert!(gpu_va::private_xmem_free_with(middle, page, false, || true));
+    assert!(gpu_va::private_xmem_matches(at, bytes, &full).is_none());
+    let partial = record(false)?;
+    assert_eq!(partial.len(), 2);
+    gpu_va::private_xmem_committed(middle, page);
+    let replacement = record(true)?;
+    assert_eq!(replacement.len(), 3);
+    assert_eq!(partial.as_ref(), &[replacement[0], replacement[2]]);
+    assert!(gpu_va::private_xmem_matches(at, bytes, &full).is_none());
+    assert!(gpu_va::private_xmem_matches(at, bytes, &partial).is_none());
+    assert!(gpu_va::private_xmem_free_with(base, size, false, || true));
     Ok(())
 }
 
@@ -505,7 +559,12 @@ fn logical_depth_authority_does_not_certify_htile_or_survive_backing_changes() -
         assert!(!request.completed_producer(producer, DirectQueueSource::GuestDirect(2), &host.queue, 1));
     }
     assert!(independent_head.can_share_selector_fence(&reader));
-    assert!(!list.can_share_selector_fence(&reader), "the depth producer cannot share its consumer's submission number");
+    assert!(!list.can_share_selector_fence(&reader), "a depth dependency is not an independent pair");
+    assert!(list.compile_depth_edge(&reader).is_ok());
+    let physical_reader = host.new_list()?;
+    assert!(physical_reader.require_submitted_depth(texture.clone(), metadata.clone(), source.clone(), false, physical));
+    physical_reader.close();
+    assert!(list.compile_depth_edge(&physical_reader).is_err());
 
     let replacement = host.new_list()?;
     let new_metadata = range(&second, 0, tile);
@@ -514,6 +573,7 @@ fn logical_depth_authority_does_not_certify_htile_or_survive_backing_changes() -
     assert!(replacement.has_depth_producer(&texture, &new_metadata, &new_samples, false, physical));
     assert!(!replacement.require_submitted_depth(texture.clone(), metadata.clone(), source.clone(), false, logical));
     publish(&mut authorities, &replacement, 3);
+    assert!(replacement.compile_depth_edge(&reader).is_err());
     assert_eq!(authorities.0.len(), 1);
     let verified = &authorities.0[0];
     assert!(verified.live().expect("live replacement").source.same_range(&new_samples));
@@ -527,6 +587,35 @@ fn logical_depth_authority_does_not_certify_htile_or_survive_backing_changes() -
     // The overlap is resolved under the physical lease at issue.
     publish(&mut authorities, &replay, 4);
     assert!(authorities.is_empty());
+
+    // Two virtual tiles entirely inside the allocation. Recommit at the
+    // same address must invalidate the old plan even with the same DSV.
+    let mut allocation = vec![0u8; 3 * tile as usize];
+    let at = (allocation.as_mut_ptr() as usize).next_multiple_of(tile as usize);
+    let bytes = 2 * tile as usize;
+    gpu_va::private_xmem_committed(at, bytes);
+    let private = gpu_va::private_texture(at as u64, bytes as u64).context("private depth shadow")?;
+    let shadow = private.private_shadow().context("missing private shadow")?;
+    let private_metadata = range(&private, 0, tile);
+    let private_samples = range(&private, tile, tile);
+    let head = host.new_list()?;
+    head.defer_native_write(gpu_va::GpuWrite { target: private.clone(), offset: tile, bytes: tile, stores: None, htile: None });
+    head.note_depth_producer(texture.clone(), private_metadata.clone(), [Some(private_samples.clone()), None], HtileEvidence::Verified);
+    head.close();
+    let next = |refresh| -> anyhow::Result<HostList> {
+        let next = host.new_list()?;
+        if refresh { next.defer_refresh(shadow, at + tile as usize, 4); }
+        assert!(next.require_submitted_depth(texture.clone(), private_metadata.clone(), private_samples.clone(), false, physical));
+        next.close();
+        Ok(next)
+    };
+    let direct = next(false)?;
+    assert_eq!(head.compile_depth_edge(&direct), Ok(()));
+    assert_eq!(head.compile_depth_edge(&next(true)?), Err("CPU read of published depth"));
+    assert!(gpu_va::private_xmem_free_with(at, bytes, false, || true));
+    gpu_va::private_xmem_committed(at, bytes);
+    assert!(head.compile_depth_edge(&direct).is_err());
+    assert!(gpu_va::private_xmem_free_with(at, bytes, false, || true));
     Ok(())
 }
 
@@ -668,6 +757,22 @@ impl super::Host {
 
 fn same_htile_interval(write: &gpu_va::GpuWrite, range: &gpu_va::GpuRead) -> bool {
     Arc::ptr_eq(&write.target, &range.target) && write.offset == range.offset && write.bytes == range.bytes
+}
+
+/// Ordinary Draw attachments, byte-UAV peers and sparse textures are
+/// views of the same XMem mappings. A complete private allocation proves
+/// isolation from section pages, including across protection splits.
+/// The exact generation vector remains part of the closed recording.
+fn attachment_backing(
+    address: usize, bytes: usize, physical: &[crate::inplace::ShaderSectionRun],
+) -> Option<(u64, Box<[gpu_va::PrivateBacking]>, bool)> {
+    let end = address.checked_add(bytes)?;
+    let (generation, backings) = gpu_va::private_xmem_snapshot(address as u64, bytes as u64);
+    let private = physical.is_empty() && gpu_va::private_backing_covers(address as u64, end as u64, &backings);
+    if physical.is_empty() && !private && !crate::inplace::unaliased_shader_gap(address, bytes) {
+        return None;
+    }
+    Some((generation, backings, private))
 }
 
 impl SectionRootRead {
@@ -965,6 +1070,7 @@ pub(crate) struct NativeAccessPlan {
     pub(super) conditional_prefix: Option<Arc<crate::conditional_depth::Snapshot>>,
     pub(super) conditional_suffix: Option<Arc<crate::conditional_depth::Snapshot>>,
     pub(super) bindless_snapshot: Option<Arc<crate::bindless_snapshot::Snapshot>>,
+    pub(super) helper_partitions: Vec<Arc<crate::bindless_snapshot::Snapshot>>,
     pub(super) private_selector_tail: bool,
     mesh_refusal: Option<String>,
     pub(super) mesh_selector_sources: Vec<crate::bindless_snapshot::Source>,
@@ -1073,7 +1179,16 @@ impl HostList {
 
     pub(crate) fn set_bindless_snapshot(&self, snapshot: Arc<crate::bindless_snapshot::Snapshot>) {
         let address = Arc::as_ptr(&snapshot) as *mut u8;
-        self.deferred().recording_native.bindless_snapshot = Some(snapshot);
+        {
+            let mut d = self.deferred();
+            let plan = &mut d.recording_native;
+            if let Some(first) = &plan.bindless_snapshot {
+                assert!(first.is_helper() && snapshot.is_helper(), "multiple guest selector checkpoints");
+                plan.helper_partitions.push(snapshot);
+            } else {
+                plan.bindless_snapshot = Some(snapshot);
+            }
+        }
         self.defer_write(address, crate::queue::Written::BindlessSnapshot, 0);
     }
 
@@ -1150,6 +1265,32 @@ impl HostList {
         None
     }
 
+    /// The private phase can check that a physical attachment is available,
+    /// but it cannot sample that texture. The real attachment read is
+    /// repeated by the protected Draw at its original Execute boundary.
+    pub(crate) fn packet_input(&self, mapped: bool) -> bool {
+        if self.private_selector_refusal().is_some() { return false }
+        let d = self.deferred();
+        let Some(p) = &d.closed_native else { return false };
+        if !p.detiles.is_empty() || !d.prelude_uploads.is_empty() { return false }
+        if mapped {
+            !p.external_depth_reads.is_empty() && p.external_depth_reads.iter()
+                .all(|read| read.access == DepthAccess::PhysicalAttachment)
+        } else {
+            p.external_depth_reads.is_empty()
+                && d.copies.iter().all(|s| matches!(s, Step::ExactCopy(..) | Step::Refresh(..) | Step::Fill(..)))
+        }
+    }
+
+    pub(crate) fn packet_depth_input(&self, prefix: &HostList) -> bool {
+        if self.compile_depth_edge(prefix).is_err() { return false }
+        let Some(snapshot) = prefix.bindless_prefix() else { return false };
+        let d = self.deferred();
+        let Some(plan) = &d.closed_native else { return false };
+        plan.writes.iter().all(|write| write.target.private_shadow().is_some_and(|shadow|
+            snapshot.excludes_private_write(&shadow.buffer, write.target.address() + write.offset, write.bytes)))
+    }
+
     pub(crate) fn can_share_selector_fence(&self, tail: &HostList) -> bool {
         {
             let deferred = self.deferred();
@@ -1166,6 +1307,125 @@ impl HostList {
             }
         }
         super::can_prepare_together(std::iter::once(self), &[tail], true)
+    }
+
+    /// Two ordered Executes may share retirement when the only native
+    /// producer is the depth plane explicitly imported by the private
+    /// prefix. Do not lift any CPU publication or ordinary XMem store.
+    /// This runs on sealed plans. DirectDepthAuthorities::visit repeats
+    /// the generation and overwrite checks in physical execution order.
+    pub(crate) fn compile_depth_edge(&self, tail: &HostList) -> Result<(), &'static str> {
+        self.compile_depth_access(tail, false)
+    }
+
+    /// The successor may publish its own ordered depth store. No CPU
+    /// preparation may consume the previous store before the common fence.
+    pub(crate) fn compile_packet_successor(&self, tail: &HostList) -> Result<(), &'static str> {
+        if self.can_share_selector_fence(tail) { return Ok(()) }
+        self.compile_depth_access(tail, true)
+    }
+
+    fn compile_depth_access(&self, tail: &HostList, protected: bool) -> Result<(), &'static str> {
+        let head = self.deferred();
+        let a = head.closed_native.as_ref().ok_or("open producer")?;
+        if opaque_cpu_effects(&head) || !head.texture_backs.is_empty() { return Err("CPU publication"); }
+        if !a.acceleration_writes.is_empty() || !a.physical_depth_releases.is_empty()
+            || a.conditional_prefix.is_some() || a.conditional_suffix.is_some()
+        {
+            return Err("AS, depth release or conditional");
+        }
+        let next = tail.deferred();
+        if !next.prelude_uploads.is_empty() { return Err("late uploads"); }
+        let b = next.closed_native.as_ref().ok_or("open consumer")?;
+        if b.external_depth_reads.is_empty() || a.physical_depth_producers.is_empty() {
+            return Err("no retained plane");
+        }
+        if !b.depth_reads.is_empty() { return Err("additional depth read"); }
+        for request in &b.external_depth_reads {
+            let read = &request.read;
+            let plane = a.physical_depth_producers.iter().find(|p| Arc::ptr_eq(&p.texture, &read.texture)
+                && p.metadata.same_range(&read.metadata))
+                .and_then(|p| p.planes[usize::from(read.stencil)].as_ref())
+                .filter(|p| p.source.same_range(&read.source) && p.htile.supports(request.access))
+                .ok_or("different backing, plane or HTile proof")?;
+            if depth_plane_has_deferred_write(&read.metadata, &read.source, &head.copies[plane.steps_end..])
+                || depth_plane_has_deferred_write(&read.metadata, &read.source, &next.copies[..request.steps_before])
+                || plane.writes_end != a.writes.len()
+            {
+                return Err("intervening depth overwrite");
+            }
+        }
+        if a.depth_writes.iter().any(|write| !b.external_depth_reads.iter()
+            .any(|request| Arc::ptr_eq(&write.depth, &request.read.texture))) {
+            return Err("unrelated depth write");
+        }
+        // A PrivateShadow has exactly one private XMem allocation. Its
+        // publication is a handback after the fence. The resource ledger
+        // revalidates that backing at submit; an overlapping CPU refresh
+        // cannot be hoisted across the publication. Mapped tiles and
+        // section aliases do not have this single-address property.
+        for write in &a.writes {
+            let shadow = write.target.private_shadow().ok_or("mapped write")?;
+            if !shadow.current_private_backing() || !b.external_depth_reads.iter().any(|request|
+                same_htile_interval(write, &request.read.metadata) || same_htile_interval(write, &request.read.source))
+            {
+                return Err("unrelated private write");
+            }
+            let start = write.target.address() + write.offset;
+            let end = start + write.bytes;
+            let overlaps = |at: u64, bytes: u64| at < end && start < at.saturating_add(bytes);
+            if b.detiles.iter().flat_map(|detile| &detile.sources)
+                .any(|r| overlaps(r.target.address() + r.offset, r.bytes)) {
+                return Err("detile of published depth");
+            }
+            if protected && b.mesh_selector_sources.iter().any(|s| !s.excludes_private_write(&shadow.buffer, start, write.bytes)) {
+                return Err("dynamic selector reads preceding depth");
+            }
+            // defer_native_access also requests Refresh for writes. An
+            // identical refresh of this very same Shadow is an input to
+            // both Executes. Batch flushes it before the native write
+            // declaration. Both requests stay in the normal preparation
+            // stream; neither reads the producer back to another resource.
+            let shared_input = head.copies.iter().take_while(|step| !matches!(step,
+                Step::GpuWrite(dst, ..) if Arc::ptr_eq(dst, shadow))).any(|step| matches!(step,
+                Step::Refresh(src, at, len) if Arc::ptr_eq(src, shadow) && *at as u64 == start && *len as u64 == write.bytes))
+                && !head.copies.iter().any(|step| matches!(step, Step::Host(_, _, writes, _)
+                    if writes.contains(&(Arc::as_ptr(shadow) as usize))));
+            if next.copies.iter().any(|step| match step {
+                Step::Refresh(src, at, len) => overlaps(*at as u64, *len as u64)
+                    && !(shared_input && Arc::ptr_eq(src, shadow) && *at as u64 == start && *len as u64 == write.bytes),
+                Step::Fill(_, at, len, _) | Step::ExactCopy(_, at, len, _) =>
+                    overlaps(*at as u64, *len as u64),
+                Step::Host(_, (from, to), ..) => overlaps(*from as u64, to.saturating_sub(*from) as u64),
+                Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    overlaps(at as u64, len as u64)
+                }
+                Step::GpuWrite(dst, at, len, true) if protected => {
+                    !b.writes.iter().any(|out| out.target.private_shadow().is_some_and(|backing|
+                        Arc::ptr_eq(dst, backing) && out.relative_stores().any(|store|
+                            out.target.address() + out.offset + store.start == *at as u64
+                                && store.end - store.start == *len as u64)))
+                }
+                _ => true,
+            }) {
+                return Err("CPU read of published depth");
+            }
+        }
+        for step in &head.copies {
+            let Step::GpuWrite(shadow, at, bytes, native) = step else { continue };
+            if !native || !a.writes.iter().any(|write| write.target.private_shadow().is_some_and(|backing|
+                Arc::ptr_eq(shadow, backing) && write.relative_stores().any(|store|
+                    write.target.address() + write.offset + store.start == *at as u64
+                        && store.end - store.start == *bytes as u64)))
+            {
+                return Err("unclassified handback");
+            }
+        }
+        drop(next);
+        drop(head);
+        super::can_prepare_together(std::iter::once(self), &[tail], true)
+            .then_some(()).ok_or("overlapping refresh")
     }
 
     pub(crate) fn can_pipeline_selector_prefix(&self) -> bool {
@@ -1347,9 +1607,9 @@ impl HostList {
             return false;
         }
         let Some(physical) = checked_shader_sections(address_usize, bytes_usize) else { return false };
-        if physical.is_empty() && !crate::inplace::unaliased_shader_gap(address_usize, bytes_usize) {
+        let Some((_, backings, ledger_private)) = attachment_backing(address_usize, bytes_usize, &physical) else {
             return false;
-        }
+        };
         let sections: Vec<_> = physical.iter().map(|&(_, section, offset, bytes)| (section, offset, bytes)).collect();
         let attachments: Vec<_> = mapped.collect();
         if !attachments.iter().all(|attachment| {
@@ -1359,14 +1619,13 @@ impl HostList {
         }) {
             return false;
         }
-        let (_, backings) = gpu_va::private_xmem_snapshot(address, bytes);
         let mut deferred = self.deferred();
         let plan = &mut deferred.recording_native;
         let physical = Some(physical);
         let at = plan.find_stencil_root(address_usize, bytes_usize, |entry|
             entry.physical == physical && entry.legacy_attachment.as_deref() == Some(backings.as_ref()))
             .unwrap_or_else(|| plan.retain_stencil_root(SectionRootRead { address: address_usize, bytes: bytes_usize, physical,
-                    legacy_attachment: Some(backings), ledger_private: false, ordinary_aliases: Vec::new(), deferred_copy: false,
+                    legacy_attachment: Some(backings), ledger_private, ordinary_aliases: Vec::new(), deferred_copy: false,
                     #[cfg(feature = "diagnostics")]
                     origin: std::panic::Location::caller() }));
         if !crate::list::thin::on() {
@@ -1878,11 +2137,9 @@ impl HostList {
         // Thin recordings close into the same native plan as Direct recordings.
         // Retain the attachment proof for the submission check in either case.
         if !disjoint_shader_sections(&physical, attachments.clone()) { return refuse("overlapping attachment section") }
-        let (private_generation, backings) = gpu_va::private_xmem_snapshot(address, bytes);
-        let ledger_private = gpu_va::private_backing_covers(address, end, &backings);
-        if physical.is_empty() && !ledger_private && !crate::inplace::unaliased_shader_gap(at, len) {
+        let Some((private_generation, backings, ledger_private)) = attachment_backing(at, len, &physical) else {
             return refuse("unclassified private allocation");
-        }
+        };
         let physical = Some(physical);
         let previous = plan.sparse_roots.get(&(at, len)).map(|previous| previous.proof).filter(|&index| {
             plan.stencil_roots[index].legacy_attachment.as_deref() == Some(backings.as_ref())

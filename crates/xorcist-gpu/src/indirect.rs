@@ -29,8 +29,8 @@
 //! garbage records cannot run for seconds either.
 //!
 //! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex instances, 65,535
-//! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
+//! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per compute dispatch,
+//! the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 #[cfg(test)]
@@ -46,6 +46,25 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 pub(crate) mod merge;
+
+// Token 10 reaches both paths as the standard 12-byte DispatchMesh
+// record. It is not Xbox's separate 16-byte DispatchMeshX payload.
+// A zero dimension costs nothing but all three words still belong to
+// the record. Test the product by division before the third multiply.
+const MESH_RECORD: &str = r#"
+uint mesh_count(inout uint3 g) {
+    if (any(g > 65535u)) {
+        g = uint3(0, 0, 0);
+        return 0;
+    }
+    uint xy = g.x * g.y;
+    if (g.z != 0 && xy > (1u << 22) / max(g.z, 1u)) {
+        g = uint3(0, 0, 0);
+        return 0;
+    }
+    return xy * g.z;
+}
+"#;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
@@ -131,13 +150,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // The console supplies only X for mesh dispatches. Unfilled slots can have X above 65535.
-        uint x = src_args.Load(src_at);
-        if (x <= 65535u) {
-            asked = x;
-            cost = x * 128u;
-            groups = uint3(x, 1u, 1u);
-        }
+        groups = src_args.Load3(src_at);
+        asked = mesh_count(groups);
+        cost = asked * 128u;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -326,7 +341,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_card(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{MESH_RECORD}\n{source}", widest(wide_card(device)), rest());
     // The system's compiler, else DXC (`crate::hlsl`): Wine's builtin
     // d3dcompiler_47 refuses this shader's raw buffer loads, and without it
     // every indirect draw and dispatch is dropped (kc/nvidia).
@@ -2696,8 +2711,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
     }
 
-    /// Filled mesh records with only X set must run, and unused slots must
-    /// remain empty without charging the budget.
+    /// Preserve all three standard mesh dimensions, including zero-work
+    /// records. The trailing word belongs to the stride, not the command.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
         let Some(mut warp) = WarpHarness::new() else {
@@ -2706,7 +2721,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [[1593u32, 0, 0], [0, 1, 1], [519, u32::MAX, 0]];
+        let filled = [[1593u32, 1, 1], [0, 3, 1], [519, 0, 0], [2, 3, 1], [13, 1, 3], [0, 1, 3], [2, 3, 4]];
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
         for (i, [x, y, z]) in filled.into_iter().enumerate() {
@@ -2756,11 +2771,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
                 )
             };
-            for (i, [groups, ..]) in filled.into_iter().enumerate() {
+            for (i, [x, y, z]) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, 1, 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                assert_eq!(rec, [x, y, z, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
-            let charged_filled = (1593 + 519) * 128;
+            let charged_filled = (1593 + 6 + 39 + 24) * 128;
             // As one window ahead of its draws and one by one alike.
             for i in filled.len()..RECORDS as usize {
                 assert_eq!(out[i * 8..i * 8 + 3], [0, 0, 0], "unfilled slot {i} must come out empty");
@@ -3469,10 +3484,17 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// was recorded; it charges each as often as it is read.
     #[test]
     fn warp_batch_clamps_as_the_clamp_of_one_does() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        if let Some(warp) = WarpHarness::new() { compare_clamps(warp); }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn native_batch_preserves_standard_mesh_arguments() {
+        compare_clamps(WarpHarness::on(false).expect("hardware adapter"));
+    }
+
+    fn compare_clamps(mut warp: WarpHarness) {
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
         // Every kind with many records, in two sources.
@@ -3484,13 +3506,23 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
             }
         }
-        // In passes of so few that the budget holds whatever one asks for,
-        // and one pass of them all, which it does not.
+        let extra = records.len();
+        // Includes all 22 distinct non-unit XYZ records from the first
+        // four-frame trace with differing source and executed arguments.
+        for x in 0..=32 {
+            records.push((10, [x, 3, 1, 77, 0xABCD]));
+            records.push((10, [x, 1, 3, 77, 0xABCD]));
+        }
+        for [x, y, z] in [[519, u32::MAX, 0],
+            [1593, 0, 0], [256, 256, 16], [256, 256, 64], [256, 256, 65], [65535, 65535, 65535]]
+        {
+            records.push((10, [x, y, z, 77, 0xABCD]));
+        }
         let (src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
         let (_other, other_ptr, other_gpu) = warp.shared_buffer(64 << 10);
         for (i, (_, words)) in records.iter().enumerate() {
             for (w, word) in words.iter().enumerate() {
-                // SAFETY: 400 records of 32 bytes in 64 KiB.
+                // SAFETY: fewer than 2048 records of 32 bytes in 64 KiB.
                 unsafe {
                     src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
                     other_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
@@ -3501,7 +3533,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
         let dst = warp.default_uav(64 << 10);
         let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
-        for (i, (kind, input)) in records.iter().enumerate().step_by(3) {
+        for (i, (kind, input)) in records.iter().enumerate().filter(|(i, _)| *i >= extra || i % 3 == 0) {
             let offset = i as u64 * 32;
             let words = batch::words(*kind).unwrap();
             let stride = words * 4;
@@ -3518,6 +3550,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
+                    if *kind == 10 && input[..3] == [256, 256, 64] {
+                        // Eight charges of 2^29 must not wrap to a free job.
+                        for _ in 1..8 {
+                            assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
+                        }
+                    }
                 } else {
                     assert!(record_clamp_as(
                         &warp.clamp,
@@ -3541,9 +3579,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let budget: Vec<u32> = (0..3).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
                 seen.push((read(back_ptr), budget));
             }
-            if *kind == 10 && input[0] <= 65535 {
-                assert_eq!(seen[1].0, [input[0], 1, 1]);
-                assert_eq!(seen[1].1[0], input[0] * 128);
+            if *kind == 10 {
+                let xyz = &input[..3];
+                let groups = if xyz.iter().all(|&d| d <= 65535) {
+                    xyz.iter().map(|&d| u64::from(d)).product::<u64>()
+                } else { u64::MAX };
+                let expected = if groups <= 1 << 20 { xyz } else { &[0; 3] };
+                assert_eq!(seen[1].0, expected, "standard mesh {xyz:?}");
+                if groups <= 1 << 20 { assert_eq!(seen[1].1[0], groups as u32 * 128); }
+                assert_eq!(seen[1].1[1], if groups <= 1 << 22 { groups as u32 } else { 0 });
             }
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {input:?}");
         }

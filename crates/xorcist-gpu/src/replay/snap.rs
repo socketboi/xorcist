@@ -1857,16 +1857,13 @@ pub(super) fn read_sub(
 /// A slot as it goes into the file: a constant buffer view's address as
 /// buffer and offset.
 fn resolved(r: &Recorder, mut s: Slot) -> Slot {
-    let kind = i32::from_le_bytes([s.desc[4], s.desc[5], s.desc[6], s.desc[7]]);
-    if s.kind == slot::SRV
-        && s.described != 0
-        && kind == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0
-    {
-        r.problem("views of acceleration structures are null in the capture");
-        return Slot {
-            kind: slot::SRV,
-            ..Slot::EMPTY
-        };
+    if let Some(address) = s.as_location() {
+        match r.va(address) {
+            Va::At { res, offset } => s.set_as_offset(res, offset),
+            Va::Null {} => {}
+            Va::Unknown { .. } => r.problem("DXR capture gap: untracked acceleration structure SRV address"),
+        }
+        return s;
     }
     if s.kind == slot::CBV && s.described != 0 {
         match r.va(s.address()) {
@@ -1987,7 +1984,8 @@ mod tests {
             return Ok(());
         };
         let geometry = rt::geometry(0, 3, 12, 0);
-        let inputs = rt::inputs(&geometry, 0);
+        let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0;
+        let inputs = rt::inputs(&geometry, flags);
         let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: one valid unindexed triangle geometry and writable prebuild info.
         unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes) };
@@ -2001,7 +1999,8 @@ mod tests {
             &device,
         )?;
         const OUT: &str = "DXR fixture size bytes";
-        let captured_size: u64;
+        let captured_sizes: [u64; 3];
+        let triangle = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
         // SAFETY: all resources and descriptors remain alive until the direct
         // queue's completion. Native build, clone and query have UAV barriers.
         unsafe {
@@ -2021,13 +2020,28 @@ mod tests {
                 )?;
                 resource.context("AS resource")
             };
-            let (source, clone) = (make_as()?, make_as()?);
+            let (source, clone, compact) = (make_as()?, make_as()?, make_as()?);
+            let recorder = record::recorder().context("AS descriptor recorder")?;
+            let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                ..Default::default()
+            };
+            let slot = |desc: &D3D12_SHADER_RESOURCE_VIEW_DESC|
+                Slot::new(slot::SRV, NONE, NONE, std::ptr::from_ref(desc).cast(), size_of_val(desc));
+            let null = slot(&view);
+            assert_eq!(resolved(recorder, null), null);
+            view.Anonymous.RaytracingAccelerationStructure.Location = source.GetGPUVirtualAddress();
+            let original = slot(&view);
+            let captured = resolved(recorder, original);
+            assert_ne!(captured.res, NONE);
+            assert_eq!(captured.as_location(), Some(0));
+            assert_eq!(captured.desc[..16], original.desc[..16]);
             let (vb, vertices) = gpu::buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 36, D3D12_RESOURCE_FLAG_NONE)?;
             let (scratch, _) = gpu::buffer(&device, D3D12_HEAP_TYPE_DEFAULT, sizes.ScratchDataSizeInBytes,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
-            let (query, _) = gpu::buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 8, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
-            let (readback, data) = gpu::buffer(&device, D3D12_HEAP_TYPE_READBACK, 8, D3D12_RESOURCE_FLAG_NONE)?;
-            let triangle = [-1.0f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0];
+            let (query, _) = gpu::buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 24, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+            let (readback, data) = gpu::buffer(&device, D3D12_HEAP_TYPE_READBACK, 24, D3D12_RESOURCE_FLAG_NONE)?;
             std::ptr::copy_nonoverlapping(triangle.as_ptr().cast(), vertices, 36);
             record::name(&readback, OUT);
             let mut color: Option<ID3D12Resource> = None;
@@ -2066,7 +2080,7 @@ mod tests {
                     let geometry = rt::geometry(vb.GetGPUVirtualAddress(), 3, 12, 0);
                     list4.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                         DestAccelerationStructureData: source.GetGPUVirtualAddress(),
-                        Inputs: rt::inputs(&geometry, 0),
+                        Inputs: rt::inputs(&geometry, flags),
                         ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
                         ..Default::default()
                     }, None);
@@ -2074,14 +2088,19 @@ mod tests {
                     list4.CopyRaytracingAccelerationStructure(clone.GetGPUVirtualAddress(), source.GetGPUVirtualAddress(),
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
                     list.ResourceBarrier(&[uav_barrier()]);
-                    list4.EmitRaytracingAccelerationStructurePostbuildInfo(
-                        &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                            DestBuffer: query.GetGPUVirtualAddress(), InfoType: rt::CURRENT_SIZE,
-                        },
-                        &[clone.GetGPUVirtualAddress()],
-                    );
+                    list4.CopyRaytracingAccelerationStructure(compact.GetGPUVirtualAddress(), clone.GetGPUVirtualAddress(),
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                    list.ResourceBarrier(&[uav_barrier()]);
+                    for (n, object) in [&source, &clone, &compact].into_iter().enumerate() {
+                        list4.EmitRaytracingAccelerationStructurePostbuildInfo(
+                            &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                                DestBuffer: query.GetGPUVirtualAddress() + 8 * n as u64, InfoType: rt::CURRENT_SIZE,
+                            },
+                            &[object.GetGPUVirtualAddress()],
+                        );
+                    }
                     list.ResourceBarrier(&[gpu::transition(&query, ALL, uav, COPY_SOURCE)]);
-                    list.CopyBufferRegion(&readback, 0, &query, 0, 8);
+                    list.CopyBufferRegion(&readback, 0, &query, 0, 24);
                 }
                 list.Close()?;
                 queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -2091,28 +2110,32 @@ mod tests {
                 }
                 record::present(&color, D3D12_RESOURCE_STATE_RENDER_TARGET);
             }
-            captured_size = data.cast::<u64>().read_unaligned();
-            ensure!(captured_size > 0 && captured_size <= sizes.ResultDataMaxSizeInBytes, "invalid native BLAS size {captured_size}");
+            captured_sizes = data.cast::<[u64; 3]>().read_unaligned();
+            ensure!(captured_sizes.iter().all(|&n| n > 0 && n <= sizes.ResultDataMaxSizeInBytes), "invalid native BLAS sizes {captured_sizes:?}");
         }
         assert_eq!(record::finished(), Some(folder.clone()));
         record::unhook(&device);
         let frame = wire::Frame::read(&folder.join("frame.bin"))?;
         let commands = Cmd::all(&frame.lists[frame.submits[0].lists[0] as usize].commands.0)?;
-        let rt_commands: Vec<_> = commands.iter().filter(|cmd| matches!(
-            cmd, Cmd::BuildTriangleBlas { .. } | Cmd::CloneBlas { .. } | Cmd::BlasCurrentSize { .. }
-        )).collect();
+        let rt_commands: Vec<_> = commands.iter().filter(|cmd| cmd.is_native_blas()).collect();
         assert!(matches!(rt_commands.as_slice(),
-            [Cmd::BuildTriangleBlas { count: 3, stride: 12, .. }, Cmd::CloneBlas { .. }, Cmd::BlasCurrentSize { .. }]));
+            [Cmd::BuildTriangleBlas { count: 3, stride: 12, .. }, Cmd::CloneBlas { .. },
+                Cmd::CompactBlas { .. }, Cmd::BlasCurrentSize { .. }, Cmd::BlasCurrentSize { .. }, Cmd::BlasCurrentSize { .. }]));
         assert!(frame.resources.iter().filter(|r| r.made_in == rt::AS_STATE).all(|r|
             frame.contents.iter().all(|c| c.res != r.id)));
         play::verify_queue_trace(&folder)?;
         let options = play::Options { loops: 1, ..Default::default() };
         let mut player = play::Player::load(&folder, &options)?;
         player.run(&options)?;
+        let Cmd::BuildTriangleBlas { vertices: Va::At { res, offset: 0 }, build_flags, .. } = rt_commands[0] else {
+            anyhow::bail!("missing BLAS input");
+        };
+        assert_eq!(*build_flags, flags);
+        assert_eq!(player.contents(*res)?.context("BLAS vertices")?, triangle.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
         let id = player.named(OUT).context("named DXR size output")?;
         let bytes = player.contents(id)?.context("DXR query readback")?;
-        assert_eq!(bytes, captured_size.to_le_bytes());
-        eprintln!("{name}: native BLAS build, Clone and Current Size replay matched {captured_size} bytes");
+        assert_eq!(bytes, captured_sizes.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>());
+        eprintln!("{name}: native BLAS build, Clone, Compact and Current Size replay matched {captured_sizes:?} bytes");
         Ok(())
     }
 

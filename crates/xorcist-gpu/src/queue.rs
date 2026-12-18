@@ -13,6 +13,8 @@ use crate::resource::{PAGEABLE_IIDS, PageMapping, PageSource};
 
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+mod segment;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -137,7 +139,7 @@ enum Held {
 
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RunPreparation { Separate, MayGroup }
+enum RunPreparation { Separate, MayGroup, Protected }
 
 // SAFETY: what a line holds is host lists and the title's blocks and state
 // that go with them. A line is reached only under its mutex, and the host
@@ -456,15 +458,23 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
             Held::PreparingMesh => unreachable!("a preparation occupies the front until its issuer publishes retirement"),
             Held::MeshRetirement(retirement, _owner) => retirement.finish(),
             Held::Run(mut lists, mut order, preparation) => {
-                if let Some(draw) = mesh_continuation_for(q, &lists, &order) {
+                let draw = if preparation == RunPreparation::Protected {
+                    assert!(order.iter().copied().eq(0..lists.len()) && lists.len() >= 2);
+                    Some(lists[0].mesh_continuation().expect("protected segment head"))
+                } else {
+                    mesh_continuation_for(q, &lists, &order)
+                };
+                if let Some(draw) = draw {
                     let host = crate::host::host().expect("mesh continuation host");
                     // Resolving dependent selectors can submit GPU work and
                     // wait for its results. Keep this FIFO position reserved
                     // while allowing producers to append to it in parallel.
                     held.insert(0, Held::PreparingMesh);
                     drop(held);
-                    let mut retirement = draw.issue(host, q.id, |recorded| {
-                        take_private_selector_tail(&mut lock(&line.commands), q, &lists[order[0]], Some(recorded))
+                    let rest = if preparation == RunPreparation::Protected { &lists[1..] } else { &[][..] };
+                    let mut retirement = draw.issue(host, q.id, rest, |recorded| {
+                        let owner = rest.last().unwrap_or(&lists[order[0]]);
+                        take_selector_packet(&mut lock(&line.commands), q, owner, recorded)
                     });
                     if let Some(submission) = retirement.shared_submission() {
                         q.note_direct_work(submission);
@@ -567,6 +577,78 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
     issued
 }
 
+/// Build only complete prefix/marker/continuation triples. No guest
+/// synchronisation item is moved. Once the snapshots have landed, the
+/// continuations are consumed together in the exact original order.
+#[cfg(windows)]
+fn take_selector_packet(
+    held: &mut Vec<Held>, queue: QueueToken, owner: &crate::list::Detached, recorded: &[crate::host::HostList],
+) -> Vec<crate::list::Detached> {
+    let last = recorded.last().expect("protected command");
+    if !crate::asked_for!("XORCIST_QUEUE_PACKETS") || crate::list::thin::on() {
+        return take_private_selector_tail(held, queue, owner, Some(last)).into_iter().collect();
+    }
+    // Only the private prefixes join the preceding submission. The
+    // protected packet begins at the first *next* Draw. Its attachment
+    // contract is independent of the PSO that submitted the prefixes.
+    // Every preceding producer must still admit every private read.
+    let mixed = crate::asked_for!("XORCIST_QUEUE_MIXED_PSO");
+    let mut targets = owner.mesh_continuation().and_then(|draw| draw.packet_targets());
+    let mut count = 0;
+    for triple in held[1..].chunks_exact(3).take(8) {
+        let [Held::Run(inputs, order, _), Held::Value(marker), Held::Run(draws, more, _)] = triple else { break };
+        if !marker.selector_boundary() || inputs.len() != 1 || order.as_slice() != [0]
+            || draws.len() != 1 || more.as_slice() != [0] || !owner.shares_recording(&inputs[0])
+            || !inputs[0].paired_continuation(&draws[0]) || pending_run(inputs).is_some()
+        { break }
+        let Some(candidate) = draws[0].mesh_continuation().and_then(|draw| draw.packet_targets()) else { break };
+        if mixed && count == 0 && targets.is_some() {
+            targets = Some(candidate);
+        } else if targets.as_ref() != Some(&candidate) {
+            selector_batch_refused("packet attachment or pipeline boundary");
+            break;
+        }
+        let Some(key) = &targets else { break };
+        let prefix = inputs[0].host();
+        if !prefix.packet_input(key.mapped) {
+            selector_batch_refused("packet needs non-buffer prefix");
+            break;
+        }
+        if recorded.iter().any(|head| !(head.can_share_selector_fence(prefix)
+            || key.mapped && head.packet_depth_input(prefix))) {
+            selector_batch_refused("packet prefix crosses write");
+            break;
+        }
+        count += 1;
+    }
+    if count < 2 {
+        // A final singleton also passed the full all-producer test above.
+        // Leave its own marker and continuation in the ordinary FIFO.
+        if mixed && count == 1 && recorded.len() > 1 {
+            let Held::Run(inputs, order, _) = held.remove(1) else { unreachable!() };
+            begin_conditional(queue, &inputs, &order);
+            return inputs;
+        }
+        if recorded.len() > 1 { return Vec::new() }
+        return take_private_selector_tail(held, queue, owner, Some(last)).into_iter().collect();
+    }
+    let mut prefixes = Vec::with_capacity(count);
+    let mut continuations = Vec::with_capacity(count);
+    let mut entries = held.drain(1..1 + 3 * count);
+    for _ in 0..count {
+        let Some(Held::Run(inputs, order, _)) = entries.next() else { unreachable!() };
+        let Some(Held::Value(marker)) = entries.next() else { unreachable!() };
+        let Some(Held::Run(draws, _, _)) = entries.next() else { unreachable!() };
+        assert!(marker.selector_boundary());
+        begin_conditional(queue, &inputs, &order);
+        prefixes.extend(inputs);
+        continuations.extend(draws);
+    }
+    drop(entries);
+    held.insert(1, Held::Run(continuations, (0..count).collect(), RunPreparation::Protected));
+    prefixes
+}
+
 #[cfg(windows)]
 fn take_private_selector_tail(
     held: &mut Vec<Held>, queue: QueueToken, owner: &crate::list::Detached, recorded: Option<&crate::host::HostList>,
@@ -578,7 +660,7 @@ fn take_private_selector_tail(
         selector_batch_refused("queue boundary");
         return None;
     };
-    if !can_append_selector_tail(queue, owner, recorded, lists, order) { return None }
+    if !can_append_selector_tail(queue, owner, recorded, lists, order, &held[2..]) { return None }
     let Held::Run(mut lists, order, _) = held.remove(1) else { unreachable!("private selector tail changed under the queue lock"); };
     begin_conditional(queue, &lists, &order);
     lists.pop()
@@ -587,7 +669,7 @@ fn take_private_selector_tail(
 #[cfg(windows)]
 fn can_append_selector_tail(
     queue: QueueToken, owner: &crate::list::Detached, recorded: Option<&crate::host::HostList>,
-    lists: &[crate::list::Detached], order: &[usize],
+    lists: &[crate::list::Detached], order: &[usize], following: &[Held],
 ) -> bool {
     if order.len() != 1 || lists.len() != 1 {
         selector_batch_refused("multiple native lists");
@@ -602,7 +684,14 @@ fn can_append_selector_tail(
         else if recorded.is_none() && !next.host().selector_prefix_has_completed_depth(queue.direct_source()) {
             "depth producer has not landed"
         }
-        else if recorded.is_some_and(|head| !head.can_share_selector_fence(next.host())) { "overlapping or published writes" }
+        else if let Some(list) = recorded && !list.can_share_selector_fence(next.host()) {
+            if crate::asked_for!("XORCIST_QUEUE_SEGMENTS") {
+                match segment::compile_depth_link(list, next, following) {
+                    Ok(()) => return true,
+                    Err(reason) => reason,
+                }
+            } else { "overlapping or published writes" }
+        }
         else { return true };
     selector_batch_refused(refusal);
     false
@@ -1808,8 +1897,7 @@ extern "system" fn present(
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
         if crate::capture::listed(frame) {
-            before_sync();
-            crate::capture::dump_targets(frame);
+            packet.targets = crate::capture::take_targets();
         }
     }
     #[cfg(windows)]
@@ -1921,6 +2009,8 @@ struct PresentPacket {
     tokens: [u64; 2],
     order: Option<PresentOrder>,
     shown: Shown,
+    #[cfg(feature = "diagnostics")]
+    targets: crate::capture::TargetDumps,
 }
 
 /// Admission order of tokenized and null packets for the shared display.
@@ -2001,7 +2091,11 @@ impl PresentPacket {
         let placement = [base.as_ref().map(|_| placement(parameters, 0)), overlay.as_ref().map(|_| placement(parameters, 1))]
             .map(|p| p.unwrap_or(crate::compose::Placement::WHOLE));
         let resource = base.as_ref().map_or(0, |base| base.get() as usize);
-        Some(Self { base, overlay, tokens, order: None, shown: Shown { queue, frame: 0, resource, video: false, placement } })
+        Some(Self {
+            base, overlay, tokens, order: None, shown: Shown { queue, frame: 0, resource, video: false, placement },
+            #[cfg(feature = "diagnostics")]
+            targets: Default::default(),
+        })
     }
 
     fn admit(&mut self) {
@@ -2018,6 +2112,8 @@ impl PresentPacket {
 
     fn issue(mut self) {
         debug_assert!(!self.waiting_for_present());
+        #[cfg(feature = "diagnostics")]
+        self.targets.save(self.shown.frame);
         let Some(base) = &self.base else {
             if let Some(host) = crate::host::host_made() {
                 match host.present_null(self.shown.frame) {
@@ -3231,6 +3327,13 @@ mod tests {
         let wait = slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, signal_slot(q) + 8);
         let present_x = slot::<extern "system" fn(This, u32, *const Plane, *const u8) -> HRESULT>(q, 0x100);
         let frame = frame_count();
+        #[cfg(feature = "diagnostics")]
+        let target_dump = crate::capture::folder()
+            .filter(|_| crate::capture::dump_on() && crate::capture::listed(frame + 1))
+            .map(|folder| {
+                crate::capture::note_target(texture);
+                folder.join(format!("frame-{}-00-{texture:?}-256x256-f28.png", frame + 1))
+            });
         assert_eq!(present_x(q, 1, std::ptr::null(), std::ptr::null()), E_INVALIDARG);
         assert_eq!(frame_count(), frame);
         assert_eq!(wait(q, gate, 1), S_OK);
@@ -3264,6 +3367,8 @@ mod tests {
         let parked_count = count();
         let parked_fences = frame_fences();
         let parked = parked_count == before && parked_fences == [0; 3];
+        #[cfg(feature = "diagnostics")]
+        let target_waited = target_dump.as_ref().is_none_or(|path| !path.exists());
         let progressed = crate::fence::completed(other_done) == 1;
         let retained = crate::resource::resource_release(texture) == 1
             && crate::resource::resource_release(later_texture) == 1;
@@ -3315,6 +3420,9 @@ mod tests {
         ensure!(null_parked && null_presented,
             "zero-plane Present did not flip in queue order: DXGI {null_parked_count} -> {null_presented_count} (expected {} -> {}), fence {null_parked_fence} -> {null_presented_fence}",
             before + 3, before + 4);
+        #[cfg(feature = "diagnostics")]
+        ensure!(target_waited && target_dump.as_ref().is_none_or(|path| path.is_file()),
+            "target capture did not follow its parked Present: waited {target_waited}, expected file {target_dump:?}");
         ensure!(host.log_messages().is_none(), "D3D12 debug layer reported errors");
         Ok(())
     }

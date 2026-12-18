@@ -405,12 +405,13 @@ wire_enum! {
         43 SetPredication { res: u32, offset: u64, op: i32 },
         /// One homogeneous global Compute UAV barrier group.
         44 ComputeUavSync { count: u32 },
+        45 CompactBlas { dst: Va, src: Va },
     }
 }
 
 /// The highest kind number of [`Cmd`].
 #[cfg(test)]
-const LAST_CMD: u8 = 44;
+const LAST_CMD: u8 = 45;
 
 /// The portable per-draw rates with two pass-through combiners.
 pub(super) fn basic_shading_rate(rate: i32) -> bool {
@@ -419,7 +420,8 @@ pub(super) fn basic_shading_rate(rate: i32) -> bool {
 
 impl Cmd {
     pub(super) fn is_native_blas(&self) -> bool {
-        matches!(self, Cmd::BuildTriangleBlas { .. } | Cmd::CloneBlas { .. } | Cmd::BlasCurrentSize { .. })
+        matches!(self, Cmd::BuildTriangleBlas { .. } | Cmd::CloneBlas { .. }
+            | Cmd::CompactBlas { .. } | Cmd::BlasCurrentSize { .. })
     }
 
     /// The commands of a list's bytes.
@@ -898,6 +900,7 @@ pub(crate) mod tests {
                 build_flags: 4, geometry_flags: 1,
             },
             Cmd::CloneBlas { dst: at(), src: at() },
+            Cmd::CompactBlas { dst: at(), src: at() },
             Cmd::BlasCurrentSize { dst: at(), src: at() },
             Cmd::BufferBarriers {
                 groups: vec![

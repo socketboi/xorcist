@@ -155,6 +155,13 @@ struct WindowKey {
 }
 
 impl Source {
+    pub(crate) fn excludes_private_write(&self, buffer: &ID3D12Resource, at: u64, size: u64) -> bool {
+        let start = if self.input.queries_raw_view_bytes() { Some(self.address) }
+            else { self.address.checked_sub(u64::from(self.input.byte_offset)) };
+        self.buffer != *buffer && self.mapped.is_none() && start.is_some_and(|start|
+            start.checked_add(self.view_bytes.max(4)).is_some_and(|end| end <= at || at.saturating_add(size) <= start))
+    }
+
     pub(crate) fn disjoint_uav(&self, list: &HostList, buffer: &ID3D12Resource, address: u64, bytes: u64) -> bool {
         self.known.is_some() || self.buffer != *buffer
             && self.raw_view.as_ref().is_none_or(|view| view.shadow.buffer != *buffer)
@@ -382,6 +389,7 @@ struct SnapshotInputs {
 
 pub(crate) struct Snapshot {
     inputs: Arc<SnapshotInputs>,
+    domains: Vec<(Source, usize)>,
     readback: std::sync::Mutex<SnapshotReadback>,
     readback_words: Vec<usize>,
     windows: Vec<(WindowKey, usize, usize)>,
@@ -399,16 +407,16 @@ enum SnapshotUse { Recording, Helper }
 
 enum SnapshotReadback {
     // The guest can execute the same saved prefix again.
-    Recording(Option<crate::texback::ReadBack>),
+    Recording(Option<Arc<crate::texback::ReadBack>>),
     // A continuation creates each helper for one checked Direct submission.
-    Helper { buffer: Option<crate::texback::ReadBack>, issued: bool },
+    Helper { buffer: Option<Arc<crate::texback::ReadBack>>, issued: bool, #[cfg(feature = "diagnostics")] offset: u64 },
     Recycled,
 }
 
 impl SnapshotReadback {
     fn readback(&self) -> Option<&crate::texback::ReadBack> {
         match self {
-            Self::Recording(buffer) | Self::Helper { buffer, .. } => buffer.as_ref(),
+            Self::Recording(buffer) | Self::Helper { buffer, .. } => buffer.as_deref(),
             Self::Recycled => crate::host::fail(format_args!("the selector helper's readback has already been recycled")),
         }
     }
@@ -431,6 +439,11 @@ type Windows = HashMap<WindowKey, Box<[u32]>>;
 struct Flight {
     words: FlightWords,
     windows: Windows,
+    domains: HashMap<(SelectorWord, u64), Box<[u32]>>,
+}
+
+fn verify_domains() -> bool {
+    cfg!(feature = "diagnostics") && crate::asked_for!("XORCIST_SEGMENT_RANGES")
 }
 
 /// Stamped observations retained by native submission. The lookup indexes
@@ -440,6 +453,7 @@ pub(crate) struct ProofRounds(Vec<(Arc<SnapshotInputs>, Arc<FlightWords>)>);
 
 pub(crate) struct Proof {
     pub(crate) rounds: ProofRounds,
+    domains: HashMap<(SelectorWord, u64), Box<[u32]>>,
     by_input: HashMap<RawSelectorInput, u32>,
     by_word: HashMap<SelectorWord, u32>,
     windows: Windows,
@@ -555,7 +569,7 @@ impl ProofRounds {
 impl Proof {
     fn from_flight(inputs: Arc<SnapshotInputs>, flight: Flight) -> Self {
         let mut proof = Self { rounds: ProofRounds(Vec::new()), by_input: HashMap::new(), by_word: HashMap::new(),
-            windows: Windows::new(), chain_words: HashMap::new(),
+            windows: Windows::new(), chain_words: HashMap::new(), domains: HashMap::new(),
             conditional_words: Default::default(),
             #[cfg(feature = "diagnostics")]
             conditional_jobs: 0,
@@ -576,6 +590,7 @@ impl Proof {
 
     fn append_flight(&mut self, inputs: Arc<SnapshotInputs>, flight: Flight) {
         self.windows.extend(flight.windows);
+        self.domains.extend(flight.domains);
         self.append_words(inputs, flight.words);
     }
 
@@ -583,6 +598,10 @@ impl Proof {
         self.by_input.reserve(words.values.len());
         self.by_word.reserve(words.values.len());
         for (source, &value) in inputs.sources.iter().zip(&words.values) {
+            #[cfg(feature = "diagnostics")]
+            if verify_domains() && let Some(early) = self.domain_word(source) && early != value {
+                crate::host::fail(format_args!("segment selector changed at {:#x} between prefix and helper", source.address));
+            }
             self.by_input.entry(source.input).or_insert(value);
             if let Some(word) = source.word() { self.by_word.entry(word).or_insert(value); }
         }
@@ -607,6 +626,16 @@ impl Proof {
     pub(crate) fn mixed_timeline(&self) -> [usize; 6] {
         [self.conditional_jobs, self.conditional_consumed, self.helper_submissions, self.helper_readbacks,
             self.elided_submissions, self.elided_readbacks]
+    }
+
+    fn domain_word(&self, source: &Source) -> Option<u32> {
+        if self.domains.is_empty() || source.known.is_some() || source.mapped.is_some()
+            || source.input.constant || !source.input.byte_offset.is_multiple_of(4) { return None }
+        let mut key = source.word()?;
+        let offset = source.input.byte_offset;
+        key.address = key.address.checked_sub(u64::from(offset))?;
+        key.offset = key.offset.checked_sub(u64::from(offset))?;
+        self.domains.get(&(key, source.view_bytes))?.get((offset / 4) as usize).copied()
     }
 
     fn resolve_prepared(&mut self, sources: Vec<Source>) -> Vec<Source> {
@@ -634,6 +663,7 @@ impl Proof {
                 { self.conditional_consumed += 1; }
                 Some(value)
             });
+            let value = value.or_else(|| (!verify_domains()).then(|| self.domain_word(&source)).flatten());
             if let Some(value) = value {
                 // A window match provides bytes, not a licence to reuse a
                 // descriptor. Validate the newly resolved source and add it
@@ -762,31 +792,31 @@ pub(crate) fn profile_mode() -> Option<bool> {
     })
 }
 
-/// Copy-only Direct submissions in the original Draw's FIFO turn. Carry
-/// that guest queue into the native submission so reads of a physical
-/// depth/stencil plane can prove their earlier producer in that queue.
-fn resolve_chain(
-    host: &crate::host::Host, guest: Option<usize>, proof: &mut Proof, stages: &[SelectorStage], batch_words: usize,
-    heap: Option<&crate::descriptor::Heap>,
-    mut source: impl FnMut(&HostList, &SelectorStage, &Proof, RawSelectorInput) -> Option<Source>,
-) -> Option<()> {
-    let max_rounds = if stages.iter().all(|stage| stage.gpu_conditions) {
-        // The guest prefix records at most one batch. The first helper
-        // turn can finish that same dependency level before advancing.
-        stages.iter().flat_map(|stage| stage.plan.reads()).map(|read| read.selector_rounds(true)).max().unwrap_or(0) + 1
-    } else {
-        3
-    };
-    let mut level = 1;
-    let mut helpers: Vec<HostList> = Vec::new();
-    #[cfg(feature = "diagnostics")]
-    let serial = profile_mode() == Some(true);
-    #[cfg(not(feature = "diagnostics"))]
-    let serial = false;
-    let words_per_submission = batch_words.checked_mul(if serial { 1 } else { 4 })?;
-    let mut reads: Vec<_> = stages.iter().flat_map(|stage| stage.plan.reads().iter().map(move |read| (stage, read))).collect();
-    loop {
-        let pending_span = crate::timeline::span("selector.pending");
+/// A dependency level is local to one invocation. Another invocation can
+/// use identical numeric slots with a different heap or a different producer.
+pub(crate) struct ChainJob<'a> {
+    stages: &'a [SelectorStage],
+    heap: Option<&'a crate::descriptor::Heap>,
+    proof: &'a mut Proof,
+    reads: Vec<(&'a SelectorStage, &'a xorcist_shader::emit::bindless::HeapRead)>,
+    max_rounds: usize,
+}
+
+impl<'a> ChainJob<'a> {
+    pub(crate) fn new(proof: &'a mut Proof, stages: &'a [SelectorStage], heap: Option<&'a crate::descriptor::Heap>) -> Self {
+        let max_rounds = if stages.iter().all(|stage| stage.gpu_conditions) {
+            stages.iter().flat_map(|stage| stage.plan.reads()).map(|read| read.selector_rounds(true)).max().unwrap_or(0) + 1
+        } else {
+            3
+        };
+        let reads = stages.iter().flat_map(|stage| stage.plan.reads().iter().map(move |read| (stage, read))).collect();
+        Self { stages, heap, proof, reads, max_rounds }
+    }
+
+    fn pending(&mut self, level: usize) -> Option<Vec<(&'a SelectorStage, RawSelectorInput)>> {
+        let _span = crate::timeline::span("selector.pending");
+        let proof = &self.proof;
+        let reads = &mut self.reads;
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
         let mut unfinished = 0;
@@ -798,8 +828,6 @@ fn resolve_chain(
                 missing |= observed.is_none();
                 observed
             })?;
-            // The proof only adds observations. An expression that found
-            // every word it used cannot request a different one next round.
             if missing {
                 reads[unfinished] = (stage, read);
                 unfinished += 1;
@@ -809,26 +837,44 @@ fn resolve_chain(
             }
         }
         reads.truncate(unfinished);
-        pending_span.end();
-        if pending.is_empty() {
-            for list in helpers { crate::list::recycle_direct_helper(list); }
-            return Some(());
-        }
-        if level >= max_rounds {
-            tracing::debug!(target: "xorcist_gpu::htile_binding", max_rounds, count = pending.len(),
+        if !pending.is_empty() && level >= self.max_rounds {
+            tracing::debug!(target: "xorcist_gpu::htile_binding", max_rounds = self.max_rounds, count = pending.len(),
                 "bindless selector dependencies exceeded the proven round count");
             return None;
         }
-        // The entire group was requested using the same previous level.
-        // Record its private readbacks together and extend the proof only
-        // after their shared fence has retired every result.
-        for group in pending.chunks(words_per_submission) {
-            proof.rounds.validate();
+        Some(pending)
+    }
+}
+
+/// All words at this level were requested from completed proofs. Pack
+/// neighbouring independent requests into one private list. The original
+/// graphics Executes, CPU publications and queue markers never enter here.
+fn resolve_chains(
+    host: &crate::host::Host, guest: Option<usize>, jobs: &mut [ChainJob<'_>], batch_words: usize,
+    mut source: impl FnMut(usize, &HostList, &SelectorStage, &ChainJob<'_>, RawSelectorInput) -> Option<Source>,
+) -> Option<()> {
+    let mut helpers: Vec<HostList> = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let serial = profile_mode() == Some(true);
+    #[cfg(not(feature = "diagnostics"))]
+    let serial = false;
+    let limit = if serial { 1 } else { 4 };
+    for level in 1.. {
+        let pending = jobs.iter_mut().map(|job| job.pending(level)).collect::<Option<Vec<_>>>()?;
+        let mut batches = pending.iter().enumerate().flat_map(|(i, inputs)|
+            inputs.chunks(batch_words).map(move |chunk| (i, chunk))).peekable();
+        if batches.peek().is_none() {
+            for list in helpers { crate::list::recycle_direct_helper(list); }
+            return Some(());
+        }
+        while batches.peek().is_some() {
             let mut snapshots = Vec::new();
             let mut lists = Vec::new();
-            #[cfg(feature = "diagnostics")]
-            let elided = proof.elided_readbacks;
-            for batch in group.chunks(batch_words) {
+            // Keep the original cap on submitted source words. Never fuse
+            // two chunks of the same proof into a single list.
+            let mut budget = batch_words.checked_mul(limit)?;
+            while let Some(&(_, first)) = batches.peek() {
+                if first.len() > budget || lists.len() == limit { break }
                 let mut span = crate::timeline::span("selector.reset-helper");
                 let list = if let Some(list) = helpers.pop() {
                     list.reset();
@@ -836,29 +882,69 @@ fn resolve_chain(
                 } else {
                     crate::list::direct_helper(host).ok()?
                 };
-                span.next("selector.resolve-sources");
-                let sources = batch.iter().map(|&(stage, input)| {
-                    let resolved = source(&list, stage, proof, input);
-                    if resolved.is_none() {
-                        tracing::debug!(target: "xorcist_gpu::htile_binding", ?input, level,
-                            "could not retain a dependent bindless selector source");
-                    }
-                    resolved
-                }).collect::<Option<Vec<_>>>()?;
-                #[cfg(feature = "diagnostics")]
-                let consumed = proof.conditional_consumed;
-                let sources = proof.resolve_prepared(sources);
-                if sources.is_empty() {
+                let mut layouts = Vec::new();
+                let mut total = 0u64;
+                let mut retained = ProofRounds(Vec::new());
+                let mut last = None;
+                let mut remaining = batch_words;
+                while let Some(&(i, batch)) = batches.peek() {
+                    if last == Some(i) || batch.len() > remaining || batch.len() > budget { break }
+                    batches.next();
+                    last = Some(i);
+                    remaining -= batch.len();
+                    budget -= batch.len();
+                    let job = &mut jobs[i];
+                    job.proof.rounds.validate();
+                    span.next("selector.resolve-sources");
+                    let sources = batch.iter().map(|&(stage, input)| {
+                        let resolved = source(i, &list, stage, job, input);
+                        if resolved.is_none() {
+                            tracing::debug!(target: "xorcist_gpu::htile_binding", ?input, level,
+                                "could not retain a dependent bindless selector source");
+                        }
+                        resolved
+                    }).collect::<Option<Vec<_>>>()?;
+                    let proof = &mut *job.proof;
                     #[cfg(feature = "diagnostics")]
-                    if proof.conditional_consumed != consumed { proof.elided_readbacks += 1; }
+                    let consumed = proof.conditional_consumed;
+                    let sources = proof.resolve_prepared(sources);
+                    #[cfg(feature = "diagnostics")]
+                    if verify_domains() && !sources.is_empty() {
+                        let covered = sources.iter().filter(|s| proof.domain_word(s).is_some()).count();
+                        tracing::info!(target: "xorcist_gpu::segment", prefix = proof.submission(), level,
+                            words = sources.len(), covered, "checked selector domain");
+                    }
+                    if sources.is_empty() {
+                        #[cfg(feature = "diagnostics")]
+                        if proof.conditional_consumed != consumed {
+                            proof.elided_readbacks += 1;
+                            proof.elided_submissions += 1;
+                        }
+                        continue;
+                    }
+                    let chain = job.heap.and_then(|heap| chains::Batch::plan(&list, heap,
+                        &proof.rounds.0[0].0.descriptors, Some(proof), job.stages, &sources));
+                    let layout = Snapshot::layout(sources, chain, Vec::new())?;
+                    retained.0.extend(proof.rounds.0.iter().cloned());
+                    let at = total;
+                    total = total.checked_add(layout.bytes)?;
+                    layouts.push((i, at, layout));
+                }
+                if layouts.is_empty() {
                     list.close();
                     helpers.push(list);
                     continue;
                 }
-                let chain = heap.and_then(|heap| chains::Batch::plan(&list, heap, &proof.rounds.0[0].0.descriptors, Some(proof), stages, &sources));
                 span.next("selector.record-snapshot");
-                snapshots.push(Snapshot::record_batch(&list, sources, Vec::new(), chain, SnapshotUse::Helper)?);
-                list.retain_mesh_proof(proof.rounds.clone(), Vec::new());
+                let shared = Snapshot::storage(&list, total)?;
+                for (i, at, layout) in layouts {
+                    let buffer = if layout.bytes == 0 { None } else { shared.clone() };
+                    #[cfg(feature = "diagnostics")]
+                    if buffer.is_some() && at == 0 { jobs[i].proof.helper_readbacks += 1; }
+                    let snapshot = Snapshot::record_layout(&list, layout, Vec::new(), SnapshotUse::Helper, buffer, at)?;
+                    snapshots.push((i, snapshot));
+                }
+                list.retain_mesh_proof(retained, Vec::new());
                 span.next("selector.close-helper");
                 list.close();
                 lists.push(list);
@@ -866,35 +952,35 @@ fn resolve_chain(
             if !lists.is_empty() {
                 #[cfg(feature = "diagnostics")]
                 {
-                    proof.helper_submissions += 1;
-                    proof.helper_readbacks += snapshots.iter().filter(|snapshot| snapshot.has_gpu_readback()).count();
-                }
-                #[cfg(feature = "diagnostics")]
-                if crate::asked_for!("XORCIST_EXECUTION_TRACE") {
-                    counts::HELPER_GROUPS.fetch_add(1, Ordering::Relaxed);
+                    jobs[snapshots[0].0].proof.helper_submissions += 1;
+                    if crate::asked_for!("XORCIST_EXECUTION_TRACE") {
+                        counts::HELPER_GROUPS.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let mut span = crate::timeline::span("selector.submit-helper");
                 helpers.extend(host.execute_checked_direct(lists, guest));
                 span.next("selector.extend-proof");
-                for snapshot in snapshots {
+                for (i, snapshot) in snapshots {
+                    let proof = &mut *jobs[i].proof;
                     let (inputs, words) = snapshot.take_flight()?;
                     proof.append_flight(inputs, words);
                     snapshot.collect_chains(proof);
                 }
-            } else {
-                #[cfg(feature = "diagnostics")]
-                if proof.elided_readbacks != elided { proof.elided_submissions += 1; }
             }
         }
-        level += 1;
     }
+    unreachable!()
+}
+
+pub(crate) fn resolve_mesh_packet(host: &crate::host::Host, guest: usize, jobs: &mut [ChainJob<'_>]) -> Option<()> {
+    resolve_chains(host, Some(guest), jobs, CONTINUATION_BATCH_WORDS,
+        |_, list, stage, job, input| stage.source(list, job.heap?, &job.proof.rounds.0[0].0.descriptors, input))
 }
 
 pub(crate) fn resolve_mesh_chain(
     host: &crate::host::Host, guest: usize, proof: &mut Proof, stages: &[SelectorStage], heap: &crate::descriptor::Heap,
 ) -> Option<()> {
-    resolve_chain(host, Some(guest), proof, stages, CONTINUATION_BATCH_WORDS, Some(heap),
-        |list, stage, proof, input| stage.source(list, heap, &proof.rounds.0[0].0.descriptors, input))
+    resolve_mesh_packet(host, guest, &mut [ChainJob::new(proof, stages, Some(heap))])
 }
 
 const COMPARE: &str = r#"
@@ -948,6 +1034,8 @@ pub(crate) struct Guard {
     actual: ID3D12Resource,
     result: crate::texback::ReadBack,
     sparse_check: std::cell::Cell<bool>,
+    #[cfg(feature = "diagnostics")]
+    argument_bytes: std::cell::Cell<usize>,
     resident_tables: std::cell::RefCell<Vec<Arc<crate::host::sparse_resident::Table>>>,
     resident_views: std::cell::RefCell<Vec<crate::host::sparse_resident::View>>,
     #[cfg(feature = "diagnostics")]
@@ -990,6 +1078,14 @@ pub(crate) fn observes_sparse_pipeline(name: &str) -> bool {
 
 impl Guard {
     pub(crate) fn record(list: &HostList, proof: &Proof) -> Option<Self> {
+        Self::record_after(list, proof, None)
+    }
+
+    /// The preceding list has closed its predicate and sparse UAV scopes.
+    /// Include their zero checks in this list's ordinary GPU comparison.
+    /// A failed comparison propagates through the entire ordered packet,
+    /// while each original status remains available for FIFO attribution.
+    pub(crate) fn record_after(list: &HostList, proof: &Proof, previous: Option<&Guard>) -> Option<Self> {
         use crate::list::native_copy_barrier;
         let host = crate::host::host()?;
         let pipeline = compare_pipeline(host)?;
@@ -998,7 +1094,20 @@ impl Guard {
         // zero. The guard rereads only words that depend on GPU contents.
         let mut samples: Vec<_> = proof.rounds.samples().filter(|(source, _)| source.known.is_none()).collect();
         samples.sort_unstable_by_key(|(source, _)| (source.buffer.as_raw() as usize, source.offset));
-        let words = u32::try_from(samples.len()).ok()?;
+        let mut status = Vec::new();
+        if let Some(previous) = previous {
+            status.push((previous.predicate.clone(), 8u64));
+            if previous.sparse_check.get() {
+                #[cfg(feature = "diagnostics")]
+                let sparse = previous.provenance.borrow().as_ref()
+                    .map_or_else(|| previous.actual.clone(), |trace| trace.buffer.clone());
+                #[cfg(not(feature = "diagnostics"))]
+                let sparse = previous.actual.clone();
+                status.push((sparse, 4));
+            }
+        }
+        let words = u32::try_from(samples.len()).ok()?
+            .checked_add(status.iter().map(|(_, size)| (*size / 4) as u32).sum())?;
         let groups = words.div_ceil(64);
         if groups > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION { return None }
         let mut spans: Vec<(&Source, u64, u64)> = Vec::new();
@@ -1021,9 +1130,29 @@ impl Guard {
                 bytes = bytes.checked_add(4)?;
             }
         }
-        let (actual, predicate) = list.selector_guard_scratch(bytes.max(4))?;
+        let mut status_at = bytes;
+        for (_, size) in &status {
+            for _ in 0..size / 4 {
+                checks.push([u32::try_from(bytes).ok()?, 0]);
+                bytes = bytes.checked_add(4)?;
+            }
+        }
+        // The global Direct scratch is reused in execution order. A successor
+        // must not overwrite its predecessor's sparse flag while gathering
+        // words, so it leases disjoint storage through the common fence.
+        let (actual, predicate) = if previous.is_some() {
+            (list.copy_scratch(bytes)?, list.copy_scratch(8)?)
+        } else {
+            list.selector_guard_scratch(bytes.max(4))?
+        };
         let (expected, expected_at, cpu) = list.scratch_at(u64::from(words + 1) * 8)?;
-        let result = list.native_direct_read_back(12)?;
+        // The two argument samples share the existing predicate fence and
+        // lease. The larger allocation is confined to the comparison run.
+        let mut result_bytes = 12;
+        if cfg!(feature = "diagnostics") && crate::asked_for!("XORCIST_SEGMENT_ARGUMENTS") {
+            result_bytes += 40;
+        }
+        let result = list.native_direct_read_back(result_bytes)?;
         // SAFETY: the upload fits the records. Each copy is inside one
         // retained backing, and each check references its copied DWORD.
         unsafe {
@@ -1040,6 +1169,15 @@ impl Guard {
                 list.keep(&source.buffer);
             }
             end_source_copies(enhanced, transitioned);
+            for (resource, size) in status {
+                // SAFETY: record_result returned these exact ranges to COMMON.
+                // All packet members execute on the same ordered Direct queue.
+                native_copy_barrier(enhanced, &resource, D3D12_BARRIER_ACCESS_COPY_SOURCE, false);
+                list.list.CopyBufferRegion(&actual, status_at, &resource, 0, size);
+                native_copy_barrier(enhanced, &resource, D3D12_BARRIER_ACCESS_COPY_SOURCE, true);
+                list.keep(&resource);
+                status_at += size;
+            }
             native_copy_barrier(enhanced, &actual, D3D12_BARRIER_ACCESS_COPY_DEST, true);
             native_copy_barrier(enhanced, &predicate, D3D12_BARRIER_ACCESS_COPY_DEST, false);
             list.list.CopyBufferRegion(&predicate, 0, &expected, expected_at, 8);
@@ -1066,6 +1204,8 @@ impl Guard {
         }
         list.changed_something();
         Some(Self { predicate, actual, result, sparse_check: std::cell::Cell::new(false),
+            #[cfg(feature = "diagnostics")]
+            argument_bytes: Default::default(),
             resident_tables: Default::default(),
             resident_views: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -1184,6 +1324,60 @@ impl Guard {
         }
     }
 
+    /// Observe the original GPU operand and the record passed to D3D12 at
+    /// the same execution point. Only defined fields of a single, always
+    /// active record are comparable. Never sample unused padding or slots.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn observe_indirect(&self, list: &HostList, kind: u32,
+        source: (&crate::shadow::Shadow, u64), native: (&ID3D12Resource, u64),
+    ) {
+        use crate::residency::{HeapClass, class_of};
+        if !crate::asked_for!("XORCIST_SEGMENT_ARGUMENTS") { return; }
+        let bytes = match kind { 0 => 16u64, 1 => 20, 10 => 12, _ => return };
+        let (shadow, address) = source;
+        let (buffer, at) = native;
+        let class = class_of(&shadow.buffer);
+        let upload = matches!(class, HeapClass::Staging | HeapClass::MappedVram);
+        if !(upload || shadow.in_place() || shadow.paged() || matches!(class, HeapClass::DeviceLocal | HeapClass::CpuVisible)) {
+            return;
+        }
+        let enhanced = list.list7().expect("checked guard uses enhanced barriers");
+        let state = list.indirect_state(buffer);
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: the retained argument and scratch ranges were checked
+        // for the original Execute. Restore both before predication starts.
+        unsafe {
+            if !upload { crate::list::native_copy_barrier(enhanced, &shadow.buffer, D3D12_BARRIER_ACCESS_COPY_SOURCE, false); }
+            list.list.CopyBufferRegion(self.result.resource(), self.result.offset() + 12, &shadow.buffer, shadow.offset(address), bytes);
+            if !upload { crate::list::native_copy_barrier(enhanced, &shadow.buffer, D3D12_BARRIER_ACCESS_COPY_SOURCE, true); }
+            if !state.contains(copy) {
+                crate::barstat::rb(&list.list, &[crate::host::transition(buffer, state, copy)]);
+            }
+            list.list.CopyBufferRegion(self.result.resource(), self.result.offset() + 32, buffer, at, bytes);
+            if !state.contains(copy) {
+                crate::barstat::rb(&list.list, &[crate::host::transition(buffer, copy, state)]);
+            }
+        }
+        self.argument_bytes.set(bytes as usize);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn report_indirect(&self, prefix: u64) {
+        let n = self.argument_bytes.get();
+        if n == 0 { return; }
+        let words = |offset: usize| {
+            let mut out = [0u32; 5];
+            for (i, dst) in out[..n / 4].iter_mut().enumerate() {
+                // SAFETY: retirement has completed both bounded GPU copies.
+                *dst = unsafe { self.result.data().add(offset + i * 4).cast::<u32>().read_unaligned() };
+            }
+            out
+        };
+        let (source, executed) = (&words(12)[..n / 4], &words(32)[..n / 4]);
+        tracing::info!(target: "xorcist_gpu::segment", prefix, ?source, ?executed, same = source == executed,
+            "protected indirect operands");
+    }
+
     pub(crate) fn matched(&self) -> bool {
         // SAFETY: the caller has synchronously retired this continuation.
         unsafe { self.result.data().cast::<u64>().read_unaligned() == 0 }
@@ -1245,10 +1439,22 @@ pub(crate) fn unarmed_sparse_check_address() -> Option<u64> {
     Some(unsafe { buffer.GetGPUVirtualAddress() })
 }
 
+/// Finalise copy ranges before allocating the readback. Packet members
+/// share storage, never the meaning of a descriptor index or a result word.
+struct CopyLayout {
+    sources: Vec<Source>,
+    chain: Option<chains::Batch>,
+    domains: Vec<(Source, usize)>,
+    copies: Vec<(usize, u64, u64, u64)>,
+    readback_words: Vec<usize>,
+    windows: Vec<(WindowKey, usize, usize)>,
+    chain_at: u64,
+    bytes: u64,
+}
+
 impl Snapshot {
-    #[cfg(feature = "diagnostics")]
-    fn has_gpu_readback(&self) -> bool {
-        self.readback.lock().unwrap_or_else(|e| e.into_inner()).readback().is_some()
+    pub(crate) fn is_helper(&self) -> bool {
+        matches!(*self.readback.lock().unwrap_or_else(|e| e.into_inner()), SnapshotReadback::Helper { .. })
     }
 
     #[cfg(test)]
@@ -1256,19 +1462,94 @@ impl Snapshot {
         Self::record_batch(list, sources, descriptors, None, SnapshotUse::Recording)
     }
 
+    // Compile the possible inputs of later selector levels into this prefix.
+    // Only the address varies at execution time. The table stamp, backing
+    // and complete accessible range must already be known. No speculative
+    // word becomes a binding or a proof until the actual chain requests it.
+    fn plan_domains(
+        list: &HostList, heap: &crate::descriptor::Heap, descriptors: &[(u64, [u32; 3])],
+        stages: &[SelectorStage],
+    ) -> Vec<(Source, usize)> {
+        let Some(host) = heap.host() else { return Vec::new() };
+        let mut domains = Vec::new();
+        let mut seen = HashSet::new();
+        for stage in stages {
+            let mut entries = Vec::new();
+            for read in stage.plan.reads() {
+                if read.selector_rounds(stage.gpu_conditions) > 0 {
+                    read.selector_table_entries(stage.gpu_conditions, &mut entries);
+                }
+            }
+            entries.sort_unstable();
+            entries.dedup();
+            for (word, entry, constant) in entries {
+                if constant { continue }
+                let Some(slot) = stage.user.get(word as usize).and_then(|base| (base / 32).checked_add(entry)) else { continue };
+                if slot < host.count() || !stage.rebased.iter().any(|&(at, _)| at == slot) { continue }
+                let Some(descriptor_index) = host.raw_index_for_slot(slot) else { continue };
+                let input = RawSelectorInput { descriptor_index, byte_offset: u32::MAX, constant: false };
+                let Some(mut view) = stage.source(list, heap, descriptors, input) else { continue };
+                if !(4..=16384).contains(&view.view_bytes) || view.known != Some(view.view_bytes as u32)
+                    || view.mapped.is_some() || !view.view_bytes.is_multiple_of(4)
+                    || !view.shadow.as_ref().is_some_and(|s| !s.in_place() && !s.paged()
+                        && s.current_private_backing() && !s.is_taken_over())
+                { continue }
+                // The extent query retained byte zero of this exact private
+                // view. Request a copy instead of returning the known size.
+                view.input.byte_offset = 0;
+                view.known = None;
+                if let Some(key) = view.word() && seen.insert((key, view.view_bytes)) {
+                    domains.push((view, 0));
+                }
+            }
+        }
+        domains.sort_by_key(|(view, _)| view.view_bytes);
+        let mut remaining = 32768;
+        domains.retain(|(view, _)| {
+            if view.view_bytes > remaining { return false }
+            remaining -= view.view_bytes;
+            true
+        });
+        domains
+    }
+
     pub(crate) fn record_prefix(
         list: &HostList, sources: Vec<Source>, descriptors: Vec<(u64, [u32; 3])>,
         stages: &[SelectorStage], heap: &crate::descriptor::Heap,
     ) -> Option<Arc<Self>> {
         let chain = chains::Batch::plan(list, heap, &descriptors, None, stages, &sources);
-        Self::record_batch(list, sources, descriptors, chain, SnapshotUse::Recording)
+        let domains = if crate::asked_for!("XORCIST_SEGMENT_RESOLVE")
+            && sources.iter().any(|s| s.known.is_none() && s.cpu_copy().is_none()) {
+            Self::plan_domains(list, heap, &descriptors, stages)
+        } else { Vec::new() };
+        Self::record_packet(list, sources, descriptors, chain, SnapshotUse::Recording, domains)
     }
 
+    #[cfg(test)]
     fn record_batch(list: &HostList, sources: Vec<Source>, descriptors: Vec<(u64, [u32; 3])>,
         chain: Option<chains::Batch>, usage: SnapshotUse,
     ) -> Option<Arc<Self>> {
-        if sources.is_empty() || list.is_native_compute() { return None }
-        let enhanced = list.list7()?;
+        Self::record_packet(list, sources, descriptors, chain, usage, Vec::new())
+    }
+
+    fn record_packet(list: &HostList, sources: Vec<Source>, descriptors: Vec<(u64, [u32; 3])>,
+        chain: Option<chains::Batch>, usage: SnapshotUse, domains: Vec<(Source, usize)>,
+    ) -> Option<Arc<Self>> {
+        let layout = Self::layout(sources, chain, domains)?;
+        let buffer = Self::storage(list, layout.bytes)?;
+        Self::record_layout(list, layout, descriptors, usage, buffer, 0)
+    }
+
+    fn storage(list: &HostList, bytes: u64) -> Option<Option<Arc<crate::texback::ReadBack>>> {
+        if bytes == 0 { return Some(None) }
+        Some(Some(Arc::new(list.native_direct_read_back(bytes).or_else(|| {
+            tracing::warn!(bytes, "could not allocate mesh selector readback");
+            None
+        })?)))
+    }
+
+    fn layout(sources: Vec<Source>, chain: Option<chains::Batch>, mut domains: Vec<(Source, usize)>) -> Option<CopyLayout> {
+        if sources.is_empty() { return None }
         let capture_windows = sources.len() <= MAX_WINDOW_SOURCES;
         let fused = chain.as_ref().map_or_else(HashMap::new, chains::Batch::first_words);
         let mut words: Vec<_> = sources.iter().enumerate()
@@ -1282,17 +1563,17 @@ impl Snapshot {
         let mut readback_words = vec![0; sources.len()];
         let mut windows = Vec::new();
         let mut captured = HashSet::new();
-        let mut copies: Vec<(&Source, u64, u64, u64)> = Vec::new();
+        let mut copies: Vec<(usize, u64, u64, u64)> = Vec::new();
         let mut bytes = 0;
         for (index, source, start, length, window) in words {
             let end = start.checked_add(length)?;
             // Merge views of the same backing, including short padding
             // between exact reads on one private shadow.
             let to = if let Some((first, from, to, through)) = copies.last_mut()
-                && first.buffer == source.buffer
+                && sources[*first].buffer == source.buffer
                 && (start <= *through
                     || start - *through <= 12
-                        && first.shadow.as_ref().zip(source.shadow.as_ref())
+                        && sources[*first].shadow.as_ref().zip(source.shadow.as_ref())
                             .is_some_and(|(first, next)| Arc::ptr_eq(first, next)))
             {
                 *through = (*through).max(end);
@@ -1300,7 +1581,7 @@ impl Snapshot {
                 *to + (start - *from)
             } else {
                 let to = bytes;
-                copies.push((source, start, to, end));
+                copies.push((index, start, to, end));
                 bytes += length;
                 to
             };
@@ -1309,21 +1590,36 @@ impl Snapshot {
                 windows.push((window, to as usize / 4, length as usize / 4));
             }
         }
+        for (source, at) in &mut domains {
+            *at = usize::try_from(bytes).ok()?;
+            bytes = bytes.checked_add(source.view_bytes)?;
+        }
         let readback_bytes = bytes.checked_add(chain.as_ref().map_or(0, chains::Batch::bytes))?;
         for (i, source) in sources.iter().enumerate() {
             if let Some(&word) = fused.get(&source.input) { readback_words[i] = bytes as usize / 4 + word; }
         }
-        let readback = if readback_bytes == 0 { None } else {
-            Some(list.native_direct_read_back(readback_bytes).or_else(|| {
-                tracing::warn!(readback_bytes, "could not allocate mesh selector readback");
-                None
-            })?)
-        };
         tracing::trace!(sources = sources.len(), copies = copies.len(), windows = windows.len(), bytes, "recorded bindless selector readback");
+        Some(CopyLayout { sources, chain, domains, copies, readback_words, windows, chain_at: bytes, bytes: readback_bytes })
+    }
+
+    fn record_layout(list: &HostList, layout: CopyLayout, descriptors: Vec<(u64, [u32; 3])>, usage: SnapshotUse,
+        readback: Option<Arc<crate::texback::ReadBack>>, offset: u64,
+    ) -> Option<Arc<Self>> {
+        if list.is_native_compute() || !offset.is_multiple_of(4) { return None }
+        let enhanced = list.list7()?;
+        let CopyLayout { sources, chain, mut domains, copies, mut readback_words, mut windows, chain_at, bytes } = layout;
+        if bytes != 0 && offset.checked_add(bytes)? > readback.as_ref()?.capacity() { return None }
+        if offset != 0 {
+            let base = usize::try_from(offset / 4).ok()?;
+            for word in &mut readback_words { *word = word.checked_add(base)?; }
+            for (_, at, _) in &mut windows { *at = at.checked_add(base)?; }
+            for (_, at) in &mut domains { *at = at.checked_add(usize::try_from(offset).ok()?)?; }
+        }
+        let bytes = chain_at.checked_add(offset)?;
         list.flush_indirect();
         list.flush_mapped_depth();
         list.leave_mesh();
-        let transitioned = begin_source_copies(enhanced, sources.iter());
+        let transitioned = begin_source_copies(enhanced, sources.iter().chain(domains.iter().map(|(s, _)| s)));
         for source in &sources {
             if source.known.is_none() && let Some(read) = &source.mapped {
                 // Native submission validates the reservation and waits for
@@ -1331,12 +1627,20 @@ impl Snapshot {
                 list.defer_native_read(read.clone());
             }
         }
-        for (source, start, to, end) in copies {
+        for (index, start, to, end) in copies {
+            let source = &sources[index];
             let readback = readback.as_ref().expect("GPU selector words have readback storage");
             // SAFETY: each run holds validated DWORDs, with any padding
             // confined to one private shadow. The destination fits the lease.
-            unsafe { list.list.CopyBufferRegion(readback.resource(), readback.offset() + to,
+            unsafe { list.list.CopyBufferRegion(readback.resource(), readback.offset() + offset + to,
                 &source.buffer, start, end - start) };
+        }
+        for (source, at) in &domains {
+            let buffer = readback.as_ref().expect("selector domain has readback storage");
+            // SAFETY: the entire view is within one retained private backing.
+            // Its destination follows the word copies and precedes chain output.
+            unsafe { list.list.CopyBufferRegion(buffer.resource(), buffer.offset() + *at as u64,
+                &source.buffer, source.offset, source.view_bytes) };
         }
         end_source_copies(enhanced, transitioned);
         if let Some(chain) = &chain {
@@ -1345,12 +1649,12 @@ impl Snapshot {
         list.changed_something();
         let readback = match usage {
             SnapshotUse::Recording => SnapshotReadback::Recording(readback),
-            SnapshotUse::Helper => SnapshotReadback::Helper { buffer: readback, issued: false },
+            SnapshotUse::Helper => SnapshotReadback::Helper { buffer: readback, issued: false, #[cfg(feature = "diagnostics")] offset },
         };
         let snapshot = Arc::new(Self {
             inputs: Arc::new(SnapshotInputs { sources, descriptors }),
             readback: std::sync::Mutex::new(readback),
-            readback_words, windows, chain: chain.map(|chain| (chain, bytes)), submission: AtomicU64::new(0),
+            readback_words, windows, domains, chain: chain.map(|chain| (chain, bytes)), submission: AtomicU64::new(0),
             queue: AtomicUsize::new(0), mappings: Default::default(), words: Default::default(),
             #[cfg(test)]
             observations: Default::default(),
@@ -1369,7 +1673,8 @@ impl Snapshot {
                     crate::host::fail(format_args!("a selector helper cannot be submitted twice")),
             }
             #[cfg(feature = "diagnostics")]
-            if let Some(buffer) = readback.readback() {
+            if let Some(buffer) = readback.readback()
+                && !matches!(*readback, SnapshotReadback::Helper { offset, .. } if offset != 0) {
                 crate::timeline::point("selector snapshot readback issued", buffer.capacity());
                 if crate::asked_for!("XORCIST_EXECUTION_TRACE") {
                     if matches!(*readback, SnapshotReadback::Helper { .. }) {
@@ -1390,6 +1695,7 @@ impl Snapshot {
                 }
             }
         }
+        for (source, _) in &self.domains { source.validate(); }
         if let Some((chain, _)) = &self.chain {
             chain.validate();
             #[cfg(feature = "diagnostics")]
@@ -1412,6 +1718,14 @@ impl Snapshot {
             crate::host::fail(format_args!("bindless selector readback is still in flight"));
         }
         *self.words.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Private XMem has a single address. Refuse even a speculative window
+    /// into a depth handback, including the chain evaluator's wider reads.
+    pub(crate) fn excludes_private_write(&self, buffer: &ID3D12Resource, at: u64, size: u64) -> bool {
+        let separate = |s: &Source| s.excludes_private_write(buffer, at, size);
+        self.inputs.sources.iter().all(separate) && self.domains.iter().all(|(s, _)| separate(s))
+            && self.chain.as_ref().is_none_or(|(chain, _)| chain.sources_match(separate))
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -1447,7 +1761,8 @@ impl Snapshot {
             let completed = buffer.take();
             *readback = SnapshotReadback::Recycled;
             drop(readback);
-            if let Some(completed) = completed { recycle_completed_readback(completed); }
+            // Keep the lease until every partition has consumed its chain.
+            if let Some(completed) = completed.and_then(Arc::into_inner) { recycle_completed_readback(completed); }
         }
     }
 
@@ -1497,9 +1812,19 @@ impl Snapshot {
             }).collect();
             (key, words)
         }).collect();
+        let domains = self.domains.iter().map(|(source, at)| {
+            source.validate_backing();
+            let buffer = readback.expect("selector domain has readback storage");
+            let values = (0..source.view_bytes as usize / 4).map(|i| {
+                // SAFETY: the fence covers the whole domain. Storage is
+                // locked against reuse until the per-flight copy completes.
+                unsafe { buffer.data().add(*at + i * 4).cast::<u32>().read_unaligned() }
+            }).collect();
+            ((source.word().expect("retained selector domain"), source.view_bytes), values)
+        }).collect();
         drop(storage);
         *self.words.lock().unwrap_or_else(|e| e.into_inner()) = Some(Flight {
-            words: FlightWords { submission, values: words, mappings }, windows,
+            words: FlightWords { submission, values: words, mappings }, windows, domains,
         });
         self.submission.store(0, Ordering::Release);
     }
@@ -1610,6 +1935,49 @@ fn packed_selector_guard_checks_all_records_and_ignores_padding() -> anyhow::Res
     host.execute(&[&lists[0]]);
     ensure!(results[0].0.matched(), "replayed packed guard lost its input records");
     ensure!(results[0].0.missing_sparse_texture().is_none(), "replayed guard kept a previous cube status");
+    // Each head is followed by two independent, valid selector sets. Only
+    // the first packet may publish the two sentinel writes. A wrong selector
+    // and a sparse miss must both reach the third Execute without CPU help.
+    let mut replayed = Vec::new();
+    for (head, (prior, changed, missing)) in lists.into_iter().zip(&results) {
+        let mut packet = vec![head];
+        let mut guards = Vec::new();
+        let effects = host.read_back(16).context("linked predicate effects")?;
+        for i in 0..2u64 {
+            let list = host.new_list()?;
+            let enhanced = list.list7().context("linked barriers")?;
+            // SAFETY: restore all source DWORDs before each valid comparison.
+            // The readback, upload and original buffer outlive the packet.
+            unsafe {
+                native_copy_barrier(enhanced, &buffer, D3D12_BARRIER_ACCESS_COPY_DEST, false);
+                list.list.CopyBufferRegion(&buffer, 0, &upload, 0, bytes);
+                native_copy_barrier(enhanced, &buffer, D3D12_BARRIER_ACCESS_COPY_DEST, true);
+                list.list.CopyBufferRegion(effects.resource(), i * 4, &upload, 0, 4);
+            }
+            let guard = Guard::record_after(&list, &proof, Some(guards.last().unwrap_or(prior)))
+                .context("linked GPU predicate")?;
+            guard.enable(&list);
+            // SAFETY: the retained upload contains the nonzero record at 28.
+            unsafe { list.list.CopyBufferRegion(effects.resource(), i * 4, &upload, 28, 4); }
+            guard.disable(&list);
+            guard.record_result(&list);
+            list.close();
+            packet.push(list);
+            guards.push(guard);
+        }
+        let before = crate::host::submissions().0;
+        let mut packet = host.issue_direct_segment(packet, None, Vec::new(), true).wait();
+        ensure!(crate::host::submissions() == (before + 1, before + 1));
+        let valid = !changed && missing.is_none();
+        for (i, guard) in guards.iter().enumerate() {
+            ensure!(guard.matched() == valid, "lost GPU status in successor {i}");
+            // SAFETY: one fence covers the two separate output DWORDs.
+            let effect = unsafe { effects.data().cast::<u32>().add(i).read_unaligned() };
+            ensure!(effect == u32::from(valid), "wrong predicated successor effect {effect}");
+        }
+        replayed.push(packet.remove(0));
+    }
+    let lists = replayed;
     let completed = results.iter().map(|(guard, _, _)| (guard.result.resource().as_raw(), guard.result.offset()))
         .collect::<Vec<_>>();
     for (guard, _, _) in results { guard.recycle_result(); }
@@ -1919,11 +2287,19 @@ fn direct_selector_reads_the_aligned_srv_after_private_slot_is_recycled() -> any
     assert_eq!(unsafe { constant_readback.data().cast::<u32>().read_unaligned() }, third_value);
     if crate::host::late() {
         let head = host.issue_checked_direct(retired, None);
-        let head_number = head.submission_number().context("protected recording on the relay")?;
+        let head_number = if crate::host::relay() {
+            head.submission_number().context("protected recording on the relay")?
+        } else {
+            assert!(head.submission_number().is_none());
+            crate::host::submissions().0
+        };
         let tail_number = host.execute_late(vec![tail], vec![0], crate::host::DirectQueueSource::Internal);
         assert_eq!(tail_number, head_number + 1);
         assert_eq!(head.wait().len(), 1);
-        crate::host::settle();
+        // The returned head need not share the tail's fence. Descriptor
+        // residency (host::settle) says nothing about readback retirement.
+        crate::host::settle_for_fence();
+        assert!(crate::host::submissions().1 >= tail_number);
         let replayed = tail_snapshot.take_proof().context("pipelined selector after its own fence")?;
         replayed.rounds.validate();
         assert_eq!(replayed.observed(input), Some(expected));
@@ -2109,6 +2485,27 @@ fn direct_selector_reads_the_aligned_srv_after_private_slot_is_recycled() -> any
     assert_eq!(candidates.map(|candidate| bounded_proof.observed(candidate)),
         [Some(0), Some(0), Some(chained_value), Some(third_value)]);
 
+    // The dependency at 276 lies beyond the prefix word's window. Read
+    // both levels in the prefix and compare with the ordered GPU results.
+    let packet_list = host.new_list()?;
+    let packet = Snapshot::record_packet(&packet_list, vec![source(input)?], vec![stamp], None,
+        SnapshotUse::Recording, vec![(source(RawSelectorInput { byte_offset: 0, ..input })?, 0)])
+        .context("dependent selector packet")?;
+    packet_list.close();
+    let sample_packet = || -> anyhow::Result<Proof> {
+        host.execute(&[&packet_list]);
+        let mut sample = packet.take_proof().context("completed selector packet")?;
+        assert_eq!(sample.observed(in_range), None);
+        assert_eq!(sample.domain_word(&other_source(other_in_range)?), None);
+        assert_eq!(sample.domain_word(&source(outside)?), None);
+        assert!(sample.resolve_prepared(vec![source(in_range)?, source(outside)?]).is_empty());
+        assert_eq!(sample.observed(outside), Some(0));
+        sample.rounds.validate();
+        Ok(sample)
+    };
+    let sampled = sample_packet()?;
+    assert_eq!(sampled.observed(in_range), Some(chained_value));
+
     let change = host.new_list()?;
     let enhanced = change.list7().context("enhanced barriers")?;
     let (upload, cpu) = host.upload_buffer_own(4).context("new selector value")?;
@@ -2126,10 +2523,14 @@ fn direct_selector_reads_the_aligned_srv_after_private_slot_is_recycled() -> any
     guard.record_result(&change);
     let fused_guard = Guard::record(&change, &fused_proof).context("fused selector guard after GPU write")?;
     fused_guard.record_result(&change);
+    let packet_guard = Guard::record(&change, &sampled).context("dependent selector packet guard")?;
+    packet_guard.record_result(&change);
     change.close();
     host.execute(&[&change]);
     assert!(!guard.matched(), "the final guard compares the window's reused word");
     assert!(!fused_guard.matched(), "the final guard compares the GPU chain's downstream word");
+    assert!(!packet_guard.matched(), "the final guard compares the consumed packet word");
+    assert_eq!(sample_packet()?.observed(in_range), Some(!neighbour));
     words[4] = 0;
     descriptor::create_placed_srv(std::ptr::null(), &resource, &words, handle);
     let replacement = descriptor::view(handle).context("replacement guest SRV")?;
@@ -2291,6 +2692,13 @@ fn native_batches_archived_dependent_selector_chain() -> anyhow::Result<()> {
             for (input, value) in [(first, first_value), (second, second_value), (last[0], expected[0]), (last[1], expected[1])] {
                 cpu.add(offset(input).context("fixture address")? as usize).cast::<u32>().write(value);
             }
+            // The same descriptor indices in another invocation address
+            // different bytes. The two terminal DWORDs must never cross.
+            for (input, value) in [(second, second_value), (last[0], !expected[0]), (last[1], !expected[1])] {
+                let at = offset(input).context("second fixture address")?;
+                ensure!(at + 4 <= BYTES / 2);
+                cpu.add((BYTES / 2 + at) as usize).cast::<u32>().write(value);
+            }
             let enhanced = producer.list7().context("Enhanced Barriers")?;
             crate::list::native_copy_barrier(enhanced, &buffer, D3D12_BARRIER_ACCESS_COPY_DEST, false);
             producer.list.CopyBufferRegion(&buffer, 0, &upload, 0, BYTES);
@@ -2301,7 +2709,7 @@ fn native_batches_archived_dependent_selector_chain() -> anyhow::Result<()> {
         host.execute(&[&producer, &prefix]);
         let mut proof = snapshot.take_proof().context("GPU prefix proof")?;
         let mut requested = Vec::new();
-        resolve_chain(host, None, &mut proof, &stages, 1, None, |_, _, _, input| {
+        resolve_chains(host, None, &mut [ChainJob::new(&mut proof, &stages, None)], 1, |_, _, _, _, input| {
             requested.push(input);
             source(input)
         }).with_context(|| format!("resolve dependent GPU offsets {requested:?}"))?;
@@ -2312,6 +2720,31 @@ fn native_batches_archived_dependent_selector_chain() -> anyhow::Result<()> {
         ensure!(last.iter().all(|input| rounds[2..].iter().any(|(snapshot, _)|
             snapshot.sources.iter().any(|source| source.input == *input))));
         ensure!(last.map(|input| proof.observed(input)) == expected.map(Some));
+
+        host.execute(&[&prefix]);
+        let mut left = snapshot.take_proof().context("left prefix")?;
+        host.execute(&[&prefix]);
+        let mut right = snapshot.take_proof().context("right prefix")?;
+        let before = crate::host::submissions().0;
+        resolve_chains(host, None, &mut [
+            ChainJob::new(&mut left, &stages, None), ChainJob::new(&mut right, &stages, None),
+        ], 4, |i, _, _, _, input| {
+            let mut s = source(input)?;
+            if i == 1 {
+                s.offset += BYTES / 2;
+                s.address = s.offset;
+            }
+            Some(s)
+        }).context("packed dependent helper levels")?;
+        ensure!(crate::host::submissions() == (before + 2, before + 2));
+        for (index, (a, b)) in left.rounds.0.iter().zip(&right.rounds.0).enumerate().skip(1) {
+            ensure!(a.1.submission == before + index as u64 && a.1.submission == b.1.submission);
+        }
+        ensure!(last.map(|input| left.observed(input)) == expected.map(Some));
+        ensure!(last.map(|input| right.observed(input)) == expected.map(|word| Some(!word)));
+        #[cfg(feature = "diagnostics")]
+        ensure!(left.helper_readbacks + right.helper_readbacks == 2);
+        eprintln!("{name}: two invocations with identical slots, two levels, two shared readbacks, independent DWORDs");
 
         for changed in [false, true] {
             let check = host.new_list()?;

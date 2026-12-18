@@ -61,6 +61,18 @@ replay or separate GPU checks. Use `XORCIST_TIMELINE_WORLD=1` with the frame
 CSV to time the interval between native Presents. The live trace does not
 request another GPU readback.
 
+`--selector-range FIRST_PREFIX LAST_PREFIX` restricts `--selector-replay`
+to consecutive protected retirements in one queue. The selector archive
+keeps command-scoped descriptor and backing identities and distinguishes
+observed selections from candidate rows. The diagnostics test
+`compiled_segment_replays_captured_admission_in_order` takes this archive
+through `XORCIST_QUEUE_SEGMENT_REPLAY`. It compares serial admission with a
+single submission, compares the returned bytes and checks that stale
+generations and physical alias refusals stop publication at the first error.
+Its output covers admission receipts and selector rows. Replaying the
+original Draws and their outputs requires a graphics command and resource
+archive covering the same interval.
+
 ## Running it
 
     xorcist replay <folder> [--loops 5] [--timing detailed] [experiments]

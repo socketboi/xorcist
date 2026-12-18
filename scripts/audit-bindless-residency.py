@@ -365,7 +365,11 @@ def main():
     parser.add_argument("--metadata-replay", type=pathlib.Path)
     parser.add_argument("--selector-replay", type=pathlib.Path,
                         help="Write command-scoped resident input including actual GPU observations")
+    parser.add_argument("--selector-range", nargs=2, type=int, metavar=("FIRST_PREFIX", "LAST_PREFIX"),
+                        help="Restrict selector replay input to consecutive protected retirements in one queue")
     args = parser.parse_args()
+    if args.selector_range and not args.selector_replay:
+        parser.error("--selector-range requires --selector-replay")
     if args.partial:
         begin, end = 0, None
     else:
@@ -386,7 +390,21 @@ def main():
         "mixed_execution": mixed_execution(traces, demand, tables),
     }
     if args.selector_replay:
-        report["selector_workload"] = selector_workload(traces, demand, tables, provenance, args.selector_replay)
+        selected = traces
+        if args.selector_range:
+            first, last = args.selector_range
+            prefixes = list(traces)
+            if first not in traces or last not in traces or prefixes.index(first) > prefixes.index(last):
+                parser.error("selector range endpoints must occur in order within this capture")
+            span = prefixes[prefixes.index(first):prefixes.index(last) + 1]
+            selected = {prefix: traces[prefix] for prefix in span}
+            if len({entry["queue"] for entry in selected.values()}) != 1 or any(
+                prefix not in demand or not any(table[2] for table in tables.get(prefix, {}).values()) for prefix in span
+            ):
+                parser.error("selector range crosses a queue or lacks captured selector tables")
+            report["selector_range"] = dict(first=first, last=last, commands=len(span),
+                                            pipelines=len({entry["pso"] for entry in selected.values()}))
+        report["selector_workload"] = selector_workload(selected, demand, tables, provenance, args.selector_replay)
     print(json.dumps(report, indent=2))
 
 

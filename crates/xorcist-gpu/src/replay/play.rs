@@ -653,15 +653,27 @@ fn check_rt_capture(device: &ID3D12Device, frame: &Frame, commands: &[Vec<Cmd>])
         frame.contents.iter().all(|c| !opaque.contains(&c.res)),
         "capture contains raw bytes for opaque native acceleration structures"
     );
-    if !commands.iter().flatten().any(Cmd::is_native_blas) {
-        return Ok(());
-    }
     ensure!(
         !frame.notes.iter().any(|n| n.contains("DXR capture gap")
             || n.contains("DispatchRays") || n.contains("SetPipelineState1")
             || n.contains("views of acceleration structures")),
         "capture contains a DXR gap and cannot replay its partial BLAS commands"
     );
+    // Recording a resource identity does not reconstruct a pre-existing
+    // TLAS and the BLASes it references. Do not feed an offset to D3D12.
+    let initial = frame.descriptor_heaps.iter().flat_map(|heap| &heap.runs);
+    let changes = frame.submits.iter().flat_map(|submit| &submit.views);
+    let mut has_as_view = false;
+    for (_, _, slot) in initial.chain(changes) {
+        if let Some(offset) = slot.as_location() {
+            has_as_view = true;
+            ensure!(slot.res == NONE && offset == 0,
+                "AS SRV needs a retained TLAS producer and its BLAS dependencies (resource {}, offset {offset})", slot.res);
+        }
+    }
+    if !has_as_view && !commands.iter().flatten().any(Cmd::is_native_blas) {
+        return Ok(());
+    }
     let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: one writable Options5 feature structure.
     unsafe {
@@ -677,20 +689,25 @@ fn check_rt_capture(device: &ID3D12Device, frame: &Frame, commands: &[Vec<Cmd>])
             _ => bail!("expected a whole native acceleration-structure resource"),
         }
     };
-    let mut built = HashSet::new();
+    let mut built = HashMap::new();
     for c in frame.submits.iter().flat_map(|batch| &batch.lists)
         .filter_map(|&id| commands.get(id as usize)).flatten()
     {
         match c {
-            Cmd::BuildTriangleBlas { dst, .. } => _ = built.insert(identity(dst)?),
-            Cmd::CloneBlas { dst, src } => {
+            Cmd::BuildTriangleBlas { dst, build_flags, .. } => _ = built.insert(identity(dst)?, *build_flags),
+            Cmd::CloneBlas { dst, src } | Cmd::CompactBlas { dst, src } => {
                 let src = identity(src)?;
                 let dst = identity(dst)?;
-                ensure!(src != dst && built.contains(&src), "BLAS Clone source was not built earlier in this capture");
-                built.insert(dst);
+                ensure!(src != dst, "overlapping BLAS copy");
+                let flags = *built.get(&src).context("BLAS copy source was not built earlier in this capture")?;
+                if matches!(c, Cmd::CompactBlas { .. }) {
+                    ensure!(flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 != 0,
+                        "Compact requires ALLOW_COMPACTION on its original BLAS");
+                }
+                built.insert(dst, flags);
             }
             Cmd::BlasCurrentSize { src, .. } => {
-                ensure!(built.contains(&identity(src)?), "BLAS size query has no in-capture producer");
+                ensure!(built.contains_key(&identity(src)?), "BLAS size query has no in-capture producer");
             }
             _ => {}
         }
@@ -1896,7 +1913,10 @@ impl Player {
         };
         for c in self.commands.iter().flatten() {
             match c {
-                Cmd::RootView { va: v, .. } => va(v),
+                // Reads::note captures CPU upload pages for a triangle
+                // build. Filtering them out here builds degenerate geometry
+                // even though the recorded BLAS address is valid.
+                Cmd::RootView { va: v, .. } | Cmd::BuildTriangleBlas { vertices: v, .. } => va(v),
                 Cmd::IndexBuffer {
                     view: Some((v, _, _)),
                 } => va(v),
@@ -3014,7 +3034,7 @@ impl Player {
                         .context("basic shading rate replay requires graphics command list 5")?;
                     l.RSSetShadingRate(D3D12_SHADING_RATE(*rate), None);
                 }
-                Cmd::BuildTriangleBlas { .. } | Cmd::CloneBlas { .. } | Cmd::BlasCurrentSize { .. } => {
+                Cmd::BuildTriangleBlas { .. } | Cmd::CloneBlas { .. } | Cmd::CompactBlas { .. } | Cmd::BlasCurrentSize { .. } => {
                     self.rt_command(l, c)?;
                 }
                 Cmd::Pipeline { pso } => {
@@ -3317,11 +3337,17 @@ impl Player {
                         ..Default::default()
                     }, None);
                 }
-                Cmd::CloneBlas { dst, src } => {
+                Cmd::CloneBlas { dst, src } | Cmd::CompactBlas { dst, src } => {
+                    // The runtime reserves the full source capacity for
+                    // either mode. A smaller buffer needs a postbuild size.
                     let (src, capacity) = self.rt_address(src, 1, rt::ALIGNMENT, true)?;
                     let dst = self.rt_address(dst, capacity, rt::ALIGNMENT, true)?.0;
-                    list.CopyRaytracingAccelerationStructure(dst, src,
-                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
+                    let mode = if matches!(command, Cmd::CompactBlas { .. }) {
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
+                    } else {
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
+                    };
+                    list.CopyRaytracingAccelerationStructure(dst, src, mode);
                 }
                 Cmd::BlasCurrentSize { dst, src } => {
                     let dst = self.rt_address(dst, 8, 8, false)?.0;

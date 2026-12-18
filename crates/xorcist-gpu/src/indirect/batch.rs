@@ -25,8 +25,8 @@ pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 pub(crate) const SLOT: u32 = 32;
 /// The source buffers a pass can read.
 pub(crate) const SOURCES: usize = 4;
-/// The most executions charged by one job: the most a record costs (2^26)
-/// as often still fits 32 bits.
+/// Limit on sharing one job. Large mesh charges need an overflow
+/// check even at this multiplicity.
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
@@ -94,19 +94,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = g.y;
             record[2] = g.z;
         } else {
-            // The console supplies only X for mesh dispatches.
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
-            } else {
-                record[1] = 1;
-                record[2] = 1;
-            }
-            asked = record[0];
-            cost = record[0] * 128u;
+            uint3 g = uint3(record[0], record[1], record[2]);
+            asked = mesh_count(g);
+            record[0] = g.x;
+            record[1] = g.y;
+            record[2] = g.z;
+            cost = asked * 128u;
         }
-        cost *= job.x >> 16;
+        uint uses = job.x >> 16;
+        // A shared record can exceed 32 bits. Preserve the refusal
+        // rather than letting an overflowing charge look like zero.
+        cost = cost > 0xffffffffu / max(uses, 1u) ? 0xffffffffu : cost * uses;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();

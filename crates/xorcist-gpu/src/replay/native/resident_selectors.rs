@@ -10,20 +10,23 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::{host::{Host, HostList, transition}, replay::wire::{Dec, Wire}};
 use super::resident_bindings::{Binding, default_table};
 
+mod segment;
+
 const ABSENT: u32 = u32::MAX;
 const WIDTH: usize = 64;
 
 const PRODUCE: &str = r#"
 ByteAddressBuffer inputs : register(t0);
 RWByteAddressBuffer keys : register(u0);
-cbuffer Bounds : register(b0) { uint count; }
-[RootSignature("SRV(t0), UAV(u0), RootConstants(num32BitConstants=1,b0)")]
+cbuffer Bounds : register(b0) { uint count, first, total; }
+[RootSignature("SRV(t0), UAV(u0), RootConstants(num32BitConstants=3,b0)")]
 [numthreads(64, 1, 1)]
 void main(uint3 lane : SV_DispatchThreadID) {
     if (lane.x >= count) return;
     // The source is captured selector output, stored in reverse order.
     // The resolver receives the key from this GPU producer.
-    keys.Store(lane.x * 4, inputs.Load((count - 1 - lane.x) * 4));
+    uint id = first + lane.x;
+    keys.Store(id * 4, inputs.Load((total - 1 - id) * 4));
 }
 "#;
 
@@ -33,12 +36,12 @@ ByteAddressBuffer requests : register(t1);
 ByteAddressBuffer records : register(t2);
 ByteAddressBuffer bindings : register(t3);
 RWByteAddressBuffer output : register(u0);
-cbuffer Bounds : register(b0) { uint count, snapshots, rows, versions; }
-[RootSignature("SRV(t0), SRV(t1), SRV(t2), SRV(t3), UAV(u0), RootConstants(num32BitConstants=4,b0)")]
+cbuffer Bounds : register(b0) { uint count, snapshots, rows, versions, firstRequest; }
+[RootSignature("SRV(t0), SRV(t1), SRV(t2), SRV(t3), UAV(u0), RootConstants(num32BitConstants=5,b0)")]
 [numthreads(64, 1, 1)]
 void main(uint3 lane : SV_DispatchThreadID) {
-    uint id = lane.x;
-    if (id >= count) return;
+    if (lane.x >= count) return;
+    uint id = firstRequest + lane.x;
     uint request = id * 56;
     uint snapshot = requests.Load(request);
     uint4 key = uint4(requests.Load2(request + 4), keys.Load(id * 4), requests.Load(request + 12));
@@ -93,6 +96,12 @@ void main(uint3 lane : SV_DispatchThreadID) {
 type Request = [u32; 14];
 type Output = [u32; 4];
 
+struct Command {
+    prefix: u64,
+    first: usize,
+    end: usize,
+}
+
 #[derive(Default)]
 struct Workload {
     inputs: Vec<u32>,
@@ -104,6 +113,7 @@ struct Workload {
     observed_commands: HashSet<u64>,
     observed: usize,
     rewrites: Vec<(usize, usize)>,
+    commands: Vec<Command>,
 }
 
 impl Workload {
@@ -118,6 +128,7 @@ impl Workload {
         let mut last_version = HashMap::<[u32; 4], (Binding, usize)>::new();
         for snapshot in 0..snapshots {
             let prefix = u64::get(&mut input)?;
+            let first = replay.requests.len();
             let cohort = u32::get(&mut input)?;
             let count = u32::get(&mut input)?;
             ensure!((0..4).contains(&cohort) && count != 0, "invalid captured table header");
@@ -156,9 +167,15 @@ impl Workload {
                 [start, count]
             });
             replay.snapshots.push(range);
+            let end = replay.requests.len();
+            if let Some(command) = replay.commands.last_mut().filter(|command| command.prefix == prefix) {
+                command.end = end;
+            } else {
+                replay.commands.push(Command { prefix, first, end });
+            }
         }
         ensure!(input.bytes.is_empty(), "unexpected bytes after captured selector workload");
-        ensure!(replay.observed != 0 && !replay.rewrites.is_empty(), "capture needs selections and live descriptor rewrites");
+        ensure!(replay.observed != 0, "capture needs observed selections");
         Ok(replay)
     }
 
@@ -197,6 +214,18 @@ impl Workload {
     }
 
     fn add_physical_alias_requests(&mut self, host: &Host) -> Result<()> {
+        let [first, next] = Self::physical_alias_decisions(host)?;
+        // The key, view stamp, backing and resident slot are identical.
+        // The second command's original access proof refuses the alias.
+        let mut request = self.requests[0];
+        request[13] = u32::from(first);
+        self.push(self.inputs[0], request, self.expected[0][0], 0)?;
+        request[13] = u32::from(next);
+        self.push(self.inputs[0], request, ABSENT, 7)?;
+        Ok(())
+    }
+
+    fn physical_alias_decisions(host: &Host) -> Result<[bool; 2]> {
         use crate::gpu_va::{GpuRead, OrdinarySectionFixture, section_texture};
         let tile = crate::pagebuf::TILE;
         let mut section = OrdinarySectionFixture::new(4);
@@ -211,14 +240,7 @@ impl Workload {
         let first = authorise(first, 3 * tile);
         let next = authorise(next, tile);
         ensure!(first && !next, "physical section alias was not isolated from the earlier attachment");
-        // The key, view stamp, backing and resident slot are identical.
-        // The second command's original access proof refuses the alias.
-        let mut request = self.requests[0];
-        request[13] = u32::from(first);
-        self.push(self.inputs[0], request, self.expected[0][0], 0)?;
-        request[13] = u32::from(next);
-        self.push(self.inputs[0], request, ABSENT, 7)?;
-        Ok(())
+        Ok([first, next])
     }
 }
 
@@ -241,7 +263,7 @@ impl Kernel {
     }
 
     fn record(&self, list: &HostList, inputs: &[&ID3D12Resource], output: &ID3D12Resource, constants: &[u32], groups: u32) {
-        // SAFETY: both call sites pass buffers previously sized for their
+        // SAFETY: callers pass buffers previously sized for their
         // kernel, documented register layouts, and legal dispatch dimensions.
         unsafe {
             list.list.SetPipelineState(&self.1);
@@ -307,7 +329,7 @@ fn compare(
     let mut staged = None;
     let start = Instant::now();
     barrier(&list, &keys, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    producer.record(&list, &[&resident.source], &keys, &[count], groups);
+    producer.record(&list, &[&resident.source], &keys, &[count, 0, count], groups);
     let keys = if split {
         let readback = list.native_direct_read_back(keys_bytes).context("intermediate selector readback")?;
         barrier(&list, &keys, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -328,7 +350,7 @@ fn compare(
     let readback = list.native_direct_read_back(output_bytes).context("final resolver readback")?;
     barrier(&list, &output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     resolver.record(&list, &[&keys, &resident.requests, &resident.records, &resident.versions], &output,
-        &[count, workload.snapshots.len().try_into()?, workload.rows.len().try_into()?, workload.versions.len().try_into()?], groups);
+        &[count, workload.snapshots.len().try_into()?, workload.rows.len().try_into()?, workload.versions.len().try_into()?, 0], groups);
     barrier(&list, &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     // SAFETY: the resolver wrote every output row before this ordered copy.
     unsafe { list.list.CopyBufferRegion(readback.resource(), readback.offset(), &output, 0, output_bytes) };
@@ -350,6 +372,7 @@ fn compare(
 fn resident_selectors_resolve_captured_indices_without_an_intermediate_readback() -> Result<()> {
     let path = std::env::var_os("XORCIST_RESIDENT_SELECTOR_REPLAY").context("captured resident selector file")?;
     let mut workload = Workload::read(Path::new(&path))?;
+    ensure!(!workload.rewrites.is_empty(), "capture needs live descriptor rewrites");
     let candidates = workload.requests.len();
     workload.invalid_requests()?;
     let negatives = workload.requests.len() - candidates;

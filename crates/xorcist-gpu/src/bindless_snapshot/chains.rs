@@ -388,6 +388,10 @@ impl Batch {
         self.jobs.iter().filter(|job| !job.conditional).map(|job| (job.input, job.result as usize)).collect()
     }
 
+    pub(super) fn sources_match(&self, mut check: impl FnMut(&Source) -> bool) -> bool {
+        self.views.iter().all(|view| check(&view.source))
+    }
+
     pub(super) fn validate(&self) {
         // Candidate observations read private physical backing. If their
         // guest record changes, exact source resolution will not match and

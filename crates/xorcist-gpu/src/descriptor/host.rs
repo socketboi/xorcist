@@ -7325,6 +7325,11 @@ impl HostHeap {
         (parent < self.count + self.dynamic).then_some(parent)
     }
 
+    pub(crate) fn raw_index_for_slot(&self, parent: u32) -> Option<u32> {
+        let index = parent.checked_add(self.raw)?;
+        (self.read_slot(index, true) == Some(parent)).then_some(index)
+    }
+
     pub(crate) fn read_slot_present(&self, parent: u32, raw: bool) -> bool {
         self.kept_in(parent).is_some() && (!raw || self.raw == 0
             || self.twins.get(parent as usize).is_some_and(|twin| twin.load(std::sync::atomic::Ordering::Acquire)))

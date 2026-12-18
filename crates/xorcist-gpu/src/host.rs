@@ -10753,15 +10753,14 @@ impl Host {
         let Some((submitted, sent)) = self.submit(&[list], &[], true, false, DirectQueueSource::Internal) else {
             return 0;
         };
-        self.queue_owned_flight(submitted, sent, None, None)
+        self.queue_owned_flight(submitted, sent, None, Vec::new())
     }
 
     fn queue_owned_flight(
         &self, submitted: std::sync::MutexGuard<'_, u64>, sent: Sent, checked: Option<CheckedDirect>,
-        snapshot_tail: Option<crate::list::Detached>,
+        snapshots: Vec<crate::list::Detached>,
     ) -> u64 {
         let number = sent.number;
-        let snapshot_tail_present = snapshot_tail.is_some();
         {
             let mut line = line();
             line.joined(&sent.back, &sent.texture_back_ranges);
@@ -10771,8 +10770,8 @@ impl Host {
             let flight = Flight {
                 number,
                 fence: *target,
-                lists: snapshot_tail.into_iter().collect(),
-                order: if snapshot_tail_present { vec![0] } else { Vec::new() },
+                order: (0..snapshots.len()).collect(),
+                lists: snapshots,
                 checked,
                 card: sent.card,
                 back: sent.back,
@@ -11552,7 +11551,7 @@ impl Host {
             let plan = native_plans.next_if(|(recording, _)| std::ptr::eq(*recording, *list));
             if let Some((_, plan)) = &plan {
                 crate::descriptor::check_native_records(&plan.descriptors, None);
-                if let Some(snapshot) = &plan.bindless_snapshot {
+                for snapshot in plan.bindless_snapshot.iter().chain(&plan.helper_partitions) {
                     snapshot.begin(this_submission);
                 }
                 for source in &plan.mesh_selector_sources {

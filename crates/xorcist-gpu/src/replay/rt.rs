@@ -7,6 +7,27 @@ pub(super) const ALIGNMENT: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_A
 pub(super) const CURRENT_SIZE: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE;
 
+impl super::wire::Slot {
+    // The address is in the SRV union. The first eight bytes contain
+    // format and dimension, unlike BufferLocation in a CBV.
+    pub(super) fn as_location(&self) -> Option<u64> {
+        let union = std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous);
+        let dimension = i32::from_le_bytes(self.desc[4..8].try_into().ok()?);
+        if self.kind != super::wire::slot::SRV || self.described == 0
+            || dimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0
+        {
+            return None;
+        }
+        Some(u64::from_le_bytes(self.desc[union..union + 8].try_into().ok()?))
+    }
+
+    pub(super) fn set_as_offset(&mut self, resource: u32, offset: u64) {
+        let union = std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous);
+        self.res = resource;
+        self.desc[union..union + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+}
+
 pub(super) fn vertex_bytes(count: u32, stride: u64) -> Option<u64> {
     if count < 3 || !count.is_multiple_of(3) || stride < 12 || !stride.is_multiple_of(4) {
         return None;
@@ -16,6 +37,7 @@ pub(super) fn vertex_bytes(count: u32, stride: u64) -> Option<u64> {
 
 pub(super) fn supported_flags(build: i32, geometry: i32) -> bool {
     const BUILD: i32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0
         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0
         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0;
     const GEOMETRY: i32 = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0

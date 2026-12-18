@@ -1,5 +1,7 @@
 # Матрица трансляции GDKX → Xorcist → Windows D3D12
 
+[Direct, зависимости и replay DXR](DIRECT-QUEUE-SEGMENTS.md) · [Gen9 ExecuteCommandLists, Signal и CopyBufferRegion](DIRECT-QUEUE-SEGMENTS.md#direct-readback) · [PSO, ExecuteIndirect, Mesh](DIRECT-QUEUE-SEGMENTS.md#direct-pso) · [XMem](DIRECT-QUEUE-SEGMENTS.md#xmem)
+
 [Depth/stencil](PHASE6-GDKX-RECONSTRUCTION.md#physical-depthstencil-after-discard-and-layout-release) · [Ресурсы и освещение](PHASE6-GDKX-RECONSTRUCTION.md#матрица-совместимости-ресурсов) · [Cube и XMem](PHASE6-GDKX-RECONSTRUCTION.md#cube-xmem-replay) · [Определение видимости](PHASE6-GDKX-CULLING.md) · [NPU](NPU-SEMANTIC-RD.md#сверка-gdkx).
 
 Матрица опирается на локальную CHM GDKX October 2026 (261000), заголовки Gen8/Gen9 и checkout `upstream-93aa9a92`. Она фиксирует контракт, путь, расхождения и критерии корректности. Контракты Xbox и Windows указаны отдельно, включая проверки Phase 6.

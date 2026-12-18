@@ -522,8 +522,10 @@ pub(crate) fn save_after(frame: u64, buffer: ID3D12Resource, footprint: D3D12_PL
 /// structure: floats scaled by their largest value, depth by its range).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
-static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
-    std::sync::Mutex::new(Vec::new());
+static TARGETS: Mutex<TargetDumps> = Mutex::new(TargetDumps(Vec::new()));
+
+#[derive(Default)]
+pub(crate) struct TargetDumps(Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>);
 
 const TARGET_LIMIT: usize = 12;
 
@@ -552,7 +554,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if targets.len() < TARGET_LIMIT && !targets.iter().any(|&(r, _)| r == resource as usize)
+    if targets.0.len() < TARGET_LIMIT && !targets.0.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
     {
         // SAFETY: the owned copy keeps the texture alive.
@@ -562,22 +564,27 @@ pub(crate) fn note_target(resource: crate::object::This) {
         {
             return;
         }
-        targets.push((resource as usize, copy));
+        targets.0.push((resource as usize, copy));
     }
 }
 
-/// At the present of frame `frame`: saves the noted targets.
-pub(crate) fn dump_targets(frame: u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
-    let Some(host) = crate::host::host() else { return };
-    for (i, (resource, copy)) in targets.into_iter().enumerate() {
-        let texture = &copy.texture;
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        // Every submission has run; the dump's list moves it there and back.
-        let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, resource as crate::object::This, &d);
+pub(crate) fn take_targets() -> TargetDumps {
+    std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl TargetDumps {
+    /// The retained targets travel with their Present. A guest fence can
+    /// keep the producer pending after the title calls PresentX.
+    pub(crate) fn save(self, frame: u64) {
+        if self.0.is_empty() { return }
+        let Some(host) = crate::host::host() else { return };
+        for (i, (resource, copy)) in self.0.into_iter().enumerate() {
+            let texture = &copy.texture;
+            // SAFETY: the retained host copy keeps the texture alive.
+            let d = unsafe { texture.GetDesc() };
+            let state = copy.state.load(Ordering::Acquire);
+            dump_one(host, texture, state, frame, i, resource as crate::object::This, &d);
+        }
     }
 }
 
@@ -615,7 +622,9 @@ fn dump_one(
     };
     let (read, stencil) = read;
     list.close();
-    host.execute(&[&list]);
+    // The guest FIFO is parked at this Present. Submit the readback on the
+    // host without draining later guest work that waits for this packet.
+    host.execute_sync_internal(&list);
     if let Some((buffer, footprint)) = stencil {
         stencil_values(&buffer, &footprint, frame, resource);
     }

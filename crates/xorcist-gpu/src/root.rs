@@ -377,6 +377,7 @@ pub(crate) fn indirect_root(
 }
 
 #[cfg(windows)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct Reference(usize);
 
 #[cfg(windows)]

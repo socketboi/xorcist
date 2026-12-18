@@ -2449,11 +2449,19 @@ unsafe extern "system" fn copy_blas(
         own!(this, ID3D12GraphicsCommandList4_Vtbl.CopyRaytracingAccelerationStructure)(
             this, dst, src, mode,
         );
-        note_rt(this, "DXR capture gap: AS copy is not a relocatable Clone", |r| {
-            if mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE {
-                return None;
+        let gap = match mode {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE => "DXR capture gap: untracked Clone address",
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT => "DXR capture gap: untracked Compact address",
+            _ => "DXR capture gap: unsupported AS copy mode",
+        };
+        note_rt(this, gap, |r| {
+            let dst = known_va(r, dst)?;
+            let src = known_va(r, src)?;
+            match mode {
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE => Some(Cmd::CloneBlas { dst, src }),
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT => Some(Cmd::CompactBlas { dst, src }),
+                _ => None,
             }
-            Some(Cmd::CloneBlas { dst: known_va(r, dst)?, src: known_va(r, src)? })
         });
     }
 }

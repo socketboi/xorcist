@@ -865,6 +865,28 @@ impl Drop for State {
 }
 
 impl State {
+    pub(crate) fn packet_targets(&self) -> Option<PacketTargets> {
+        let t = self.host_targets.as_ref()?;
+        if !t.mapped_colour.is_empty() { return None }
+        if t.mapped_depth && !crate::resource::mapped_htile(self.depth as This) { return None }
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if p.compute || p.stages.iter().any(closed::has_untracked_effects) { return None }
+        let pipeline = if crate::asked_for!("XORCIST_QUEUE_MIXED_PSO")
+            && self.checkpoint_pixel_masked == Some(false)
+            && let Some(root) = &self.guest_root_signatures[0]
+            && let Some((state, false)) = crate::pipeline::depth_stencil_state(self.pipeline as This)
+        {
+            PacketPipeline::Graphics {
+                root: root.clone(), heaps: self.heaps, mesh: p.mesh, depth_state: self.depth_state,
+                planes: depth_access(&state),
+            }
+        } else {
+            PacketPipeline::Exact(self.pipeline)
+        };
+        Some(PacketTargets { pipeline, depth: self.depth, mapped: t.mapped_depth,
+            keys: t.keys.clone(), resources: self.targets.clone() })
+    }
+
     pub(crate) fn can_share_guarded_graphics_fence(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This)
             .is_some_and(|pipeline| pipeline.stages.iter().all(|stage| !closed::has_untracked_effects(stage)))
@@ -1954,6 +1976,42 @@ pub(crate) fn dispatched() -> u64 {
 /// What a render target or depth view of the host is made from: the host
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
+
+/// These are the possible plane accesses. Even when the depth test,
+/// stencil reference or rasterisation differs, the actual operations
+/// remain in the original PSO on separate ordered Execute boundaries.
+fn depth_access(state: &D3D12_DEPTH_STENCIL_DESC) -> (u32, u32) {
+    let depth = state.DepthEnable.as_bool();
+    let stencil = state.StencilEnable.as_bool();
+    let selected = u32::from(depth) | u32::from(stencil) << 1;
+    let stencil_write = stencil && state.StencilWriteMask != 0 && [state.FrontFace, state.BackFace].iter().any(|face| {
+        [face.StencilFailOp, face.StencilDepthFailOp, face.StencilPassOp].iter().any(|&op| op != D3D12_STENCIL_OP_KEEP)
+    });
+    let writes = u32::from(depth && state.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL)
+        | u32::from(stencil_write) << 1;
+    (selected, writes)
+}
+
+#[derive(PartialEq, Eq)]
+enum PacketPipeline {
+    Exact(usize),
+    Graphics {
+        root: crate::root::Reference,
+        heaps: [usize; 2],
+        mesh: bool,
+        depth_state: u32,
+        planes: (u32, u32),
+    },
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct PacketTargets {
+    pipeline: PacketPipeline,
+    depth: usize,
+    pub(crate) mapped: bool,
+    keys: (Vec<TargetKey>, Option<TargetKey>),
+    resources: Vec<usize>,
+}
 
 #[derive(Clone)]
 struct MappedColourTarget {
@@ -3314,17 +3372,7 @@ impl State {
             && (!physical_htile || p.uses_depth_stencil);
         let depth_stencil = (physical_htile && mapped_depth)
             .then(|| crate::pipeline::depth_stencil_state(self.pipeline as This)).flatten();
-        let depth_usage = depth_stencil.filter(|(_, bounds)| !bounds).map(|(state, _)| {
-            let depth = state.DepthEnable.as_bool();
-            let stencil = state.StencilEnable.as_bool();
-            let selected = u32::from(depth) | u32::from(stencil) << 1;
-            let stencil_write = stencil && state.StencilWriteMask != 0 && [state.FrontFace, state.BackFace].iter().any(|face| {
-                [face.StencilFailOp, face.StencilDepthFailOp, face.StencilPassOp].iter().any(|&op| op != D3D12_STENCIL_OP_KEEP)
-            });
-            let writes = u32::from(depth && state.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL)
-                | u32::from(stencil_write) << 1;
-            (selected, writes)
-        });
+        let depth_usage = depth_stencil.filter(|(_, bounds)| !bounds).map(|(state, _)| depth_access(&state));
         let stencil_writes = depth_usage.and_then(|(selected, writes)| (selected == 2).then_some(writes == 2));
         let native_depth = depth_usage.filter(|&(_, writes)| writes != 0).and_then(|(selected, writes)| {
             let view = self.host_targets.as_ref()?.depth.as_ref()?.1.as_ref()?;
@@ -10586,6 +10634,10 @@ impl State {
                         }
                     }
                 }
+                #[cfg(feature = "diagnostics")]
+                if max == 1 && count.is_none() && let Some(guard) = &self.bindless_guard {
+                    guard.observe_indirect(list, kind, (&args, arguments), (&bounded, at));
+                }
                 if let Some(guard) = &self.bindless_guard { guard.enable(list); }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
@@ -12817,6 +12869,33 @@ void main() {
     }
 
     #[test]
+    fn packet_depth_access_tracks_both_faces_and_write_masks() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let keep = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP, StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP, StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let mut state = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(), DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            StencilEnable: true.into(), StencilWriteMask: 0xff, FrontFace: keep, BackFace: keep,
+            ..Default::default()
+        };
+        assert_eq!(super::depth_access(&state), (3, 1));
+        state.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_REPLACE;
+        assert_eq!(super::depth_access(&state), (3, 3));
+        state.StencilWriteMask = 0;
+        state.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert_eq!(super::depth_access(&state), (3, 0));
+        state.StencilWriteMask = 1;
+        state.BackFace = keep;
+        state.FrontFace.StencilPassOp = D3D12_STENCIL_OP_ZERO;
+        state.DepthEnable = false.into();
+        assert_eq!(super::depth_access(&state), (2, 2));
+        state.StencilEnable = false.into();
+        assert_eq!(super::depth_access(&state), (0, 0));
+    }
+
+    #[test]
     fn guest_root_signature_identity_controls_each_pipelines_root_arguments() {
         use super::{Root, State};
         use crate::object::{S_OK, This, slot};
@@ -12857,6 +12936,17 @@ void main() {
         let (first, second) = (make(), make());
         assert_ne!(first, second);
         assert_eq!(crate::root::indirect_root(first, &[], &[]), crate::root::indirect_root(second, &[], &[]));
+        {
+            // Equal serialised roots do not permit borrowing the other object's bindings.
+            let contract = |root, heaps, planes| super::PacketPipeline::Graphics {
+                root: crate::root::Reference::new(root).unwrap(), heaps, mesh: true, depth_state: 0, planes,
+            };
+            let key = contract(first, [3, 4], (3, 1));
+            assert!(key == contract(first, [3, 4], (3, 1)));
+            assert!(key != contract(second, [3, 4], (3, 1)));
+            assert!(key != contract(first, [3, 5], (3, 1)));
+            assert!(key != contract(first, [3, 4], (3, 3)));
+        }
         let release = slot::<extern "system" fn(This) -> u32>(first, 0x10);
         let mut state = State::default();
         state.set_root_signature(false, first);

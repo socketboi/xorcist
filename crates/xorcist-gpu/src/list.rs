@@ -438,6 +438,11 @@ impl Detached {
         std::sync::Arc::ptr_eq(&self.recording.assets, &other.recording.assets)
     }
 
+    pub(crate) fn paired_continuation(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.recording, &other.recording)
+            && self.continuation.is_none() && matches!(other.mesh_continuation(), Some(MeshContinuation::Draw(_)))
+    }
+
     fn for_execution(mut self) -> Self {
         self.capture_descriptors();
         self
@@ -1425,6 +1430,7 @@ enum DrawCall {
         address: u64,
         count: Option<u64>,
         resources: [usize; 2],
+        offsets: [u64; 2],
         #[cfg(feature = "diagnostics")]
         signature_kind: u32,
     },
@@ -1432,6 +1438,25 @@ enum DrawCall {
 
 #[cfg(windows)]
 impl DrawCall {
+    /// Keep a signature and the named resources, never a CPU copy of the
+    /// GPU-generated records. Each Execute must still resolve both ranges
+    /// against its own live backing in the original queue position.
+    fn validate_operands(self) -> bool {
+        let Self::Indirect { layout: (kind, stride, max), resources, offsets, address, count, .. } = self else {
+            return true;
+        };
+        let Some(bytes) = indirect_record_bytes(&[[kind, 0, 0, 0]], stride, max) else { return false };
+        let resolve = |i: usize, len| {
+            let (base, width) = crate::resource::buffer_bytes(resources[i] as This)?;
+            indirect_buffer_address(base as u64, width, offsets[i], len)
+        };
+        matches!(kind, 0 | 1 | 10) && resolve(0, bytes) == Some(address)
+            && match count {
+                Some(at) => resolve(1, 4) == Some(at),
+                None => resources[1] == 0,
+            }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn profile_arguments(self) -> (&'static str, [u32; 5]) {
         match self {
@@ -1452,6 +1477,9 @@ impl DrawCall {
                 state.draw_indexed(list, count, instances, first, base, first_instance),
             Self::Mesh(groups) => state.dispatch_mesh(list, groups),
             Self::Indirect { layout, address, count, .. } => {
+                if !self.validate_operands() {
+                    crate::host::fail(format_args!("protected ExecuteIndirect lost its original argument or count range"));
+                }
                 if !state.execute_indirect(list, layout, address, count) {
                     crate::host::fail(format_args!("could not record the protected indirect draw"));
                 }
@@ -1517,6 +1545,10 @@ impl Drop for PendingMesh {
 
 #[cfg(windows)]
 impl MeshContinuation {
+    pub(crate) fn segment_operands_valid(&self) -> bool {
+        matches!(self, Self::Draw(draw) if draw.call.validate_operands())
+    }
+
     pub(crate) fn waiting_for_snapshot(&self) -> Option<std::sync::Arc<crate::bindless_snapshot::Snapshot>> {
         match self {
             Self::Draw(draw) if !draw.snapshot.ready() => Some(draw.snapshot.clone()),
@@ -1525,16 +1557,70 @@ impl MeshContinuation {
     }
 
     pub(crate) fn execute(&self, host: &crate::host::Host, guest: usize) {
-        self.issue(host, guest, |_| None).finish();
+        self.issue(host, guest, &[], |_| Vec::new()).finish();
+    }
+
+    pub(crate) fn packet_targets(&self) -> Option<crate::draw::PacketTargets> {
+        let Self::Draw(draw) = self else { return None };
+        if !draw.call.validate_operands() { return None }
+        draw.bindings.lock().unwrap_or_else(|e| e.into_inner()).packet_targets()
     }
 
     pub(crate) fn issue(
-        &self, host: &crate::host::Host, guest: usize,
-        take_snapshot: impl FnOnce(&crate::host::HostList) -> Option<Detached>,
+        &self, host: &crate::host::Host, guest: usize, rest: &[Detached],
+        take_snapshots: impl FnOnce(&[crate::host::HostList]) -> Vec<Detached>,
     ) -> MeshRetirement {
-        match self {
-            Self::Draw(draw) => draw.issue(host, guest, take_snapshot),
-            Self::Refuse(reason) => crate::host::fail(format_args!("{reason}")),
+        let n = 1 + rest.len();
+        let mut lists = Vec::<crate::host::HostList>::with_capacity(n);
+        let mut members = Vec::<MeshMember>::with_capacity(n);
+        let draws = std::iter::once(self).chain(rest.iter().map(|d| d.mesh_continuation().expect("compiled continuation")))
+            .map(|pending| match pending {
+                Self::Draw(draw) => draw.as_ref(),
+                Self::Refuse(reason) => crate::host::fail(format_args!("{reason}")),
+            });
+        #[cfg(feature = "diagnostics")]
+        let start = std::time::Instant::now();
+        let mut prepared = Vec::new();
+        if n > 1 && crate::asked_for!("XORCIST_QUEUE_LEVELS") {
+            let _span = crate::timeline::span("selector.packet-levels");
+            prepared.extend(draws.clone().map(|draw| draw.inputs()));
+            let mut jobs: Vec<_> = draws.clone().zip(&mut prepared).filter_map(|(draw, (proof, state))| {
+                (!draw.selector_stages.is_empty()).then(|| crate::bindless_snapshot::ChainJob::new(
+                    proof, &draw.selector_stages, Some(state.selector_heap())))
+            }).collect();
+            crate::bindless_snapshot::resolve_mesh_packet(host, guest, &mut jobs)
+                .unwrap_or_else(|| crate::host::fail(format_args!("could not resolve packet selector dependencies")));
+        }
+        let mut resolved = prepared.into_iter();
+        for draw in draws {
+            let previous = members.last().map(|m| m.state.bindless_guard.as_ref().expect("preceding predicate"));
+            let (list, member) = draw.prepare(host, guest, previous, resolved.next(),
+                #[cfg(feature = "diagnostics")]
+                members.is_empty().then_some(start));
+            for producer in &lists {
+                if let Err(reason) = producer.compile_packet_successor(&list) {
+                    crate::host::fail(format_args!("protected segment lost ordered dependency: {reason}"));
+                }
+            }
+            lists.push(list);
+            members.push(member);
+        }
+        let batch_prefix = crate::asked_for!("XORCIST_BINDLESS_BATCH_PREFIX");
+        let tracked = batch_prefix && members.iter().all(|m| m.state.can_share_guarded_graphics_fence());
+        if batch_prefix && !tracked {
+            crate::queue::selector_batch_refused("guarded pipeline side effects");
+        }
+        let next = if tracked { take_snapshots(&lists) } else { Vec::new() };
+        let joined_prefix = !next.is_empty();
+        let can_pipeline = n == 1 && tracked && !joined_prefix && lists[0].can_pipeline_selector_prefix();
+        let recording = host.issue_direct_segment(lists, Some(guest), next, true);
+        MeshRetirement {
+            // ready() takes the channel result and drops its submission ID.
+            #[cfg(feature = "diagnostics")]
+            checked: recording.submission_number(),
+            recording, members, joined_prefix, can_pipeline,
+            #[cfg(feature = "diagnostics")]
+            pipelined_prefix: None,
         }
     }
 }
@@ -1547,19 +1633,27 @@ thread_local! {
 
 #[cfg(windows)]
 impl PendingMesh {
-    fn issue(
-        &self, host: &crate::host::Host, guest: usize,
-        take_snapshot: impl FnOnce(&crate::host::HostList) -> Option<Detached>,
-    ) -> MeshRetirement {
-        #[cfg(feature = "diagnostics")]
-        let mut profile = crate::bindless_snapshot::profile_mode().map(|_| [std::time::Instant::now(); 6]);
-        let mut span = crate::timeline::span("selector.prefix-proof");
-        let mut proof = self.snapshot.take_proof().unwrap_or_else(||
+    fn inputs(&self) -> (crate::bindless_snapshot::Proof, crate::draw::State) {
+        let proof = self.snapshot.take_proof().unwrap_or_else(||
             crate::host::fail(format_args!("mesh continuation has no completed selector snapshot")));
+        let state = self.bindings.lock().unwrap_or_else(|e| e.into_inner()).draw_bindings();
+        (proof, state)
+    }
+
+    fn prepare(
+        &self, host: &crate::host::Host, guest: usize, previous: Option<&crate::bindless_snapshot::Guard>,
+        resolved: Option<(crate::bindless_snapshot::Proof, crate::draw::State)>,
+        #[cfg(feature = "diagnostics")] start: Option<std::time::Instant>,
+    ) -> (crate::host::HostList, MeshMember) {
+        #[cfg(feature = "diagnostics")]
+        let mut profile = crate::bindless_snapshot::profile_mode()
+            .map(|_| [start.unwrap_or_else(std::time::Instant::now); 6]);
+        let mut span = crate::timeline::span("selector.prefix-proof");
+        let needs_chain = resolved.is_none() && !self.selector_stages.is_empty();
+        let (mut proof, mut state) = resolved.unwrap_or_else(|| self.inputs());
         let submission = proof.submission();
-        let mut state = self.bindings.lock().unwrap_or_else(|e| e.into_inner()).draw_bindings();
         span.next("selector.resolve-chain");
-        if !self.selector_stages.is_empty() {
+        if needs_chain {
             crate::bindless_snapshot::resolve_mesh_chain(host, guest, &mut proof, &self.selector_stages, state.selector_heap())
                 .unwrap_or_else(|| crate::host::fail(format_args!(
                     "could not resolve dependent mesh selectors after submission {submission}")));
@@ -1569,7 +1663,10 @@ impl PendingMesh {
         span.next("selector.record-guard");
         let list = direct_helper(host).unwrap_or_else(|error|
             crate::host::fail(format_args!("could not allocate mesh continuation: {error}")));
-        state.bindless_guard = Some(crate::bindless_snapshot::Guard::record(&list, &proof)
+        state.bindless_guard = Some(match previous {
+            Some(guard) => crate::bindless_snapshot::Guard::record_after(&list, &proof, Some(guard)),
+            None => crate::bindless_snapshot::Guard::record(&list, &proof),
+        }
             .unwrap_or_else(|| crate::host::fail(format_args!("could not record mesh selector verification"))));
         #[cfg(feature = "diagnostics")]
         if let Some(times) = &mut profile { times[2] = std::time::Instant::now(); }
@@ -1603,45 +1700,39 @@ impl PendingMesh {
         span.next("selector.submit-draw");
         #[cfg(feature = "diagnostics")]
         if let Some(times) = &mut profile { times[4] = std::time::Instant::now(); }
-        let batch_prefix = crate::asked_for!("XORCIST_BINDLESS_BATCH_PREFIX");
-        let tracked = batch_prefix && state.can_share_guarded_graphics_fence();
-        if batch_prefix && !tracked {
-            crate::queue::selector_batch_refused("guarded pipeline side effects");
-        }
-        let next = tracked.then(|| take_snapshot(&list)).flatten();
-        let joined_prefix = next.is_some();
-        let can_pipeline = tracked && !joined_prefix && list.can_pipeline_selector_prefix();
-        let recording = host.issue_checked_direct_and_snapshot(vec![list], Some(guest), next);
-        MeshRetirement {
+        (list, MeshMember {
+            state, scratch, submission,
             #[cfg(feature = "diagnostics")]
-            traced: traced.map(|trace| (trace, recording.submission_number())),
-            recording, state, scratch, submission,
-            joined_prefix, can_pipeline,
-            #[cfg(feature = "diagnostics")]
-            pipelined_prefix: None,
+            traced,
             #[cfg(feature = "diagnostics")]
             profile: profile.map(|times| (self.call, times)),
-        }
+        })
     }
 }
 
-/// A checked guest FIFO entry retains its Draw state and scratch while the
-/// relay owns the native recording. It is the only entry allowed to release
-/// successors after reading the predicate and sparse lookup status.
+/// Keep each recording and its status until every Execute on this fence
+/// has landed. Report selector and sparse failures in original command order.
 #[cfg(windows)]
 pub(crate) struct MeshRetirement {
     recording: crate::host::DirectRetirement,
-    state: crate::draw::State,
-    scratch: Option<crate::byte_texture::Scratch>,
-    submission: u64,
+    members: Vec<MeshMember>,
+    #[cfg(feature = "diagnostics")]
+    checked: Option<u64>,
     joined_prefix: bool,
     can_pipeline: bool,
     #[cfg(feature = "diagnostics")]
     pipelined_prefix: Option<u64>,
+}
+
+#[cfg(windows)]
+struct MeshMember {
+    state: crate::draw::State,
+    scratch: Option<crate::byte_texture::Scratch>,
+    submission: u64,
     #[cfg(feature = "diagnostics")]
     profile: Option<(DrawCall, [std::time::Instant; 6])>,
     #[cfg(feature = "diagnostics")]
-    traced: Option<(TracedExecution, Option<u64>)>,
+    traced: Option<TracedExecution>,
 }
 
 #[cfg(windows)]
@@ -1663,17 +1754,47 @@ impl MeshRetirement {
         self.recording.ready()
     }
 
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(self) {
         let _span = crate::timeline::span("selector.retire-draw");
+        #[cfg(feature = "diagnostics")]
+        let checked = self.checked;
+        // The interval from the last Close through the shared retirement
+        // belongs to the packet once. Do not charge later recording time
+        // or the common fence to every command in the diagnostic sum.
+        #[cfg(feature = "diagnostics")]
+        let mut retired_from = self.members.last().and_then(|member| member.profile.map(|(_, times)| times[4]));
+        let lists = self.recording.wait();
+        let count = self.members.len();
+        assert_eq!(lists.len(), count, "checked Direct lost a packet member");
+        for (i, (member, list)) in self.members.into_iter().zip(lists).enumerate() {
+            member.finish(list,
+                #[cfg(feature = "diagnostics")]
+                (checked, self.pipelined_prefix, self.joined_prefix && i + 1 == count, i, count),
+                #[cfg(feature = "diagnostics")]
+                retired_from);
+            #[cfg(feature = "diagnostics")]
+            if retired_from.is_some() { retired_from = Some(std::time::Instant::now()); }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = i;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl MeshMember {
+    fn finish(mut self, list: crate::host::HostList,
+        #[cfg(feature = "diagnostics")] packet: (Option<u64>, Option<u64>, bool, usize, usize),
+        #[cfg(feature = "diagnostics")] retired_from: Option<std::time::Instant>,
+    ) {
         let submission = self.submission;
-        let list = self.recording.wait().pop()
-            .expect("checked Direct returned the protected draw");
         let guard = self.state.bindless_guard.take().expect("protected mesh predicate");
         if !guard.matched() {
             crate::host::fail(format_args!("mesh selector changed after snapshot submission {submission}"));
         }
         #[cfg(feature = "diagnostics")]
         guard.report_sparse_provenance(submission);
+        #[cfg(feature = "diagnostics")]
+        guard.report_indirect(submission);
         if let Some((index, dimension)) = guard.missing_sparse_texture() {
             if index == u32::MAX {
                 crate::host::fail(format_args!("draw selected a sparse texture descriptor outside the addressable heap range, submission {submission}"));
@@ -1692,7 +1813,8 @@ impl MeshRetirement {
         guard.recycle_result();
         BYTE_ATOMIC_SCRATCH.set(self.scratch);
         #[cfg(feature = "diagnostics")]
-        if let Some((trace, checked)) = self.traced {
+        if let Some(trace) = self.traced {
+            let (checked, pipelined_prefix, joined_prefix, member_index, packet_size) = packet;
             let (kind, args) = trace.call.profile_arguments();
             let (argument, counter, signature) = match trace.call {
                 DrawCall::Indirect { address, count, signature_kind, .. } =>
@@ -1703,8 +1825,8 @@ impl MeshRetirement {
                 recording = trace.id, occurrence = trace.occurrence, queue = trace.queue,
                 prefix = submission, ?checked, kind, ?args, ?signature, ?argument, ?counter,
                 root = ?trace.root, pso = ?list.protected_pipeline_names(), selectors = %trace.selectors,
-                leases = %trace.leases, joined_prefix = usize::from(self.joined_prefix),
-                pipelined_prefix = ?self.pipelined_prefix,
+                leases = %trace.leases, joined_prefix = usize::from(joined_prefix),
+                ?pipelined_prefix, member_index, packet_size,
                 conditional_jobs = trace.selector_work[0], conditional_words = trace.selector_work[1],
                 selector_helper_submissions = trace.selector_work[2], selector_helper_readbacks = trace.selector_work[3],
                 selector_elided_submissions = trace.selector_work[4], selector_elided_readbacks = trace.selector_work[5],
@@ -1719,7 +1841,7 @@ impl MeshRetirement {
                 pso = %list.protected_pipeline_names(), frame = crate::frame::current(),
                 chain_us = (chain - start).as_micros(), guard_us = (guard - chain).as_micros(),
                 record_us = (record - guard).as_micros(), close_us = (submit - record).as_micros(),
-                retire_us = (end - submit).as_micros(), "protected Draw profile");
+                retire_us = (end - retired_from.unwrap_or(submit)).as_micros(), "protected Draw profile");
         }
         recycle_direct_helper(list);
         tracing::debug!(target: "xorcist_gpu::htile_binding", submission, "retired bindless draw continuation");
@@ -1760,9 +1882,8 @@ fn seal_bindless_snapshot(this: This, list: &crate::host::HostList, call: DrawCa
     } else {
         return false;
     };
-    static BOUNDARY: u64 = 0;
     if !cut_after(this, ValueWait {
-        address: (&raw const BOUNDARY) as u64, comparison: 8, reference: 0,
+        address: (&raw const SELECTOR_BOUNDARY) as u64, comparison: 8, reference: 0,
         mask: u32::MAX, wide: true, prefetch: false,
     }, Some(std::sync::Arc::new(continuation))) {
         crate::host::fail(format_args!("could not segment the bindless selector GPU snapshot"));
@@ -6173,6 +6294,7 @@ extern "system" fn execute_indirect(
         if list.is_some_and(|list| seal_bindless_snapshot(this, list, DrawCall::Indirect {
             layout: (kind, stride, max), address, count: counter,
             resources: [arguments as usize, count as usize],
+            offsets: [offset, count_offset],
             #[cfg(feature = "diagnostics")]
             signature_kind: *guest_kind,
         }, fresh_tail)) {
@@ -6243,7 +6365,16 @@ pub(crate) struct ValueWait {
     pub(crate) prefetch: bool,
 }
 
+#[cfg(windows)]
+static SELECTOR_BOUNDARY: u64 = 0;
+
 impl ValueWait {
+    #[cfg(windows)]
+    pub(crate) fn selector_boundary(&self) -> bool {
+        self.address == (&raw const SELECTOR_BOUNDARY) as u64 && self.comparison == 8
+            && self.reference == 0 && self.mask == u32::MAX && self.wide && !self.prefetch
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
