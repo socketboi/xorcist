@@ -26,5 +26,5 @@ This smoke test verifies the desktop compiler and validator. Translator
 execution and output comparison are separate checks. The named
 `diff_tests.rs` tests require a console compiler configured through
 `XORCIST_CONSOLE_DXC` and a compatible D3D12 device. Those tests can return
-early when either is unavailable. The smoke runner uses no console SDK component,
+early when either is unavailable. The smoke runner uses no GDKX component,
 console shader, game data or GPU, and does not establish hardware coverage.

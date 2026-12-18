@@ -1868,7 +1868,9 @@ pub(crate) fn run_with(
 const REFUSED: [&str; 3] = ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"];
 
 fn console(hash: &str) -> Option<crate::native::NativeProgram> {
-    let dir = std::env::var_os("XORCIST_EXACT64_SHADERS").map(std::path::PathBuf::from)?;
+    let dir = std::env::var_os("XORCIST_EXACT64_SHADERS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Xorcist\target\bench\shaders"));
     let bytes = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))).ok()?;
     let c = crate::dxbc::Container::parse(&bytes).ok()?;
     let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))?;

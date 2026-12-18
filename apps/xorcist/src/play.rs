@@ -740,7 +740,7 @@ fn ask_reset(gone: &[String]) -> bool {
             "\nRecommended: remove these lines so the new defaults apply. Nothing else in your settings changes, and your file is kept as xorcist-settings.txt.before-v1.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
         );
         let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, caption) = (wide(&text), wide("Xorcist: recommended settings"));
+        let (text, caption) = (wide(&text), wide("xorcist: recommended settings"));
         // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
         let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) };
         answer == IDYES

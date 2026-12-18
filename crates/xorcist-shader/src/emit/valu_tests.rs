@@ -799,6 +799,34 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
 }
 
 #[test]
+fn material_record_selector_matches_gpu_conversion_and_clamp() {
+    use super::bindless::{HeapIndex, IndexOp};
+
+    let zero = 128;
+    let mut body = vec![
+        vop1(0x06, 2, vgpr(2)), // v_cvt_f32_u32 v2, v2
+        vop1(0x06, 3, vgpr(3)), // v_cvt_f32_u32 v3, v3
+    ];
+    body.extend(vop3(0x157, 0, vgpr(1), zero, vgpr(2)));
+    body.push((0x03 << 25) | (3 << 9) | u32::from(vgpr(0))); // v_add_f32 v0, v0, v3
+    body.extend(vop3(0x157, 0, vgpr(0), zero, vgpr(4)));
+    body.push(vop1(0x07, 0, vgpr(0))); // v_cvt_u32_f32 v0, v0
+    let shader = build_valu_cs(&body);
+    let proof = HeapIndex(vec![IndexOp::User(0), IndexOp::Constant(0), IndexOp::User(1), IndexOp::UintToFloat,
+        IndexOp::FloatMedian, IndexOp::User(2), IndexOp::UintToFloat, IndexOp::FloatAdd,
+        IndexOp::Constant(0), IndexOp::User(3), IndexOp::FloatMedian, IndexOp::FloatToUint]);
+    let cases = [12.75f32, -0.0, -4.25, 8000.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]
+        .map(|x| [x.to_bits(), 6010, 10, 5999.0f32.to_bits()]);
+    let mut ran = std::collections::BTreeSet::new();
+    run_cases(&shader, &cases, |backend, _, inputs, result| {
+        assert_eq!(proof.evaluate(&inputs), Some(result), "{backend} {inputs:?}");
+        ran.insert(backend.to_owned());
+    });
+    eprintln!("checked material records on {ran:?}");
+    assert_eq!(proof.evaluate(&[1, 6010, 10, 5999.0f32.to_bits()]), None);
+}
+
+#[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)
     let shader = build_valu_cs(&vop3(0x157, 0, vgpr(1), vgpr(2), vgpr(3)));
@@ -2713,6 +2741,60 @@ fn formatted_xyzw_store_uses_the_bound_uavs_type_and_width() {
     }
 }
 
+#[test]
+fn merged_image_store_uses_the_selected_texture_uav_format() {
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // Gen9 NewBE can join UINT and float stores at one image_store, with
+    // only the source of the eight descriptor words changing on each edge.
+    let mut body = s_load_dwordx4_off(12, 4, 64).to_vec(); // CBV table[2]
+    body.extend([
+        0xf424_0606, 0xfa00_0000, // s_buffer_load_dwordx2 s[24:25], s[12:15], 0
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xbf06_8018, // s_cmp_eq_u32 s24, 0
+        0xbf85_0003, // s_cbranch_scc1 to table[0]
+        0xf40c_0202, 0xfa00_0020, // s_load_dwordx8 s[8:15], s[4:5], 32 (float)
+        0xbf82_0002, // s_branch to the store
+        0xf40c_0202, 0xfa00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0 (UINT)
+        0x7e04_0219, // v_mov_b32 v2, s25
+        0x7e06_02f2, // v_mov_b32 v3, 1.0
+        0x7e08_02f0, // v_mov_b32 v4, 0.5
+        0x7e0a_0280, // v_mov_b32 v5, 0
+        0x7e02_0280, // v_mov_b32 v1, 0
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xf020_1f08, 0x0002_0200, // image_store v[2:5], v[0:1], s[8:15], dmask:0xf, 2D
+    ]);
+    let texture = |entry| UsedResource { dwords: 8, ..table_buffer(ResourceType::Uav, entry) };
+    let shader = build_table_typed_cs(&body, vec![texture(0), texture(1), table_buffer(ResourceType::Cbv, 2)])
+        .expect("merged texture store shader");
+    assert!(shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES));
+
+    let uint = 0x7f80_0123; // an integer word with float NaN bits
+    let float = 1.5f32.to_bits();
+    for (adapter, host) in Host::adapters() {
+        let (root, pso) = host.compute_pipeline(&shader).expect("merged texture store pipeline");
+        for (choice, bits) in [(0, uint), (1, float)] {
+            let input = [choice, bits];
+            let mut user = vec![0; shader.user_data_dwords().max(1) as usize];
+            for entry in &shader.user_data {
+                if entry.root == RootType::Table { user[entry.index as usize] = 32; }
+            }
+            let out = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(user)), (1, Root::View { srv: true, data: vec![
+                    0, (1 << super::VIEW_COMPONENT_SHIFT) | super::VIEW_INTEGER, 0, 0,
+                ] })],
+                views: &[View::RawUav(1), View::UintTextureUav(4, 1), View::TextureUav(4, 1), View::Cbv(&input)],
+                samplers: &[], groups: [1, 1, 1],
+            }).expect("merged texture UAV store");
+            if choice == 0 {
+                assert_eq!(out[1], [uint; 4], "{adapter}");
+            } else {
+                assert_eq!(out[2], [float, 1.0f32.to_bits(), 0.5f32.to_bits(), 0].repeat(4), "{adapter}");
+            }
+        }
+        eprintln!("{adapter}: UINT word and four FLOAT channels matched");
+    }
+}
+
 /// Non-`d16` typed loads (`buffer_load_format_x`) are used by
 /// `CS_BlendshapeTranslationsHSSGraphOutputExtract` (reading `HSSGraphOut`
 /// `R16_UINT`) and `CS_PedStandardSkinning_*` (reading bone indices). Verify
@@ -3849,6 +3931,23 @@ fn cube_array_gather_and_resinfo_match_rdna2() {
         &[[0; 4]],
         |backend, _, _, got| {
             assert_eq!(&got[..4], &[4, 4, 12, 1], "{backend}: 2-cube resinfo");
+        },
+    );
+
+    // Gen9 GetDimensions of a declared cube array uses 2D_ARRAY and returns
+    // its cube count directly, as the original shader stores all four words.
+    let mut psv = vec![0u8; 52];
+    psv[..4].copy_from_slice(&48u32.to_le_bytes());
+    psv.extend([1u32, 24, 3, 1, 0, 0, 9, 0].into_iter().flat_map(u32::to_le_bytes));
+    let array_word = (res_w0 & !(7 << 3)) | (5 << 3);
+    let declared = build_cube_cs(&[array_word, res_w1], 4, &psv);
+    run_cube_cases(
+        &declared,
+        View::CubeArray(4, 3, &texels),
+        4,
+        &[[0; 4]],
+        |backend, _, _, got| {
+            assert_eq!(&got[..4], &[4, 4, 3, 1], "{backend}: 3-cube declared dimensions");
         },
     );
 }

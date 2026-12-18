@@ -15,6 +15,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
 fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_with_psv(words, srv, &[])
+}
+
+fn build_with_psv(words: &[u32], srv: (u8, u32), psv: &[u8]) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -52,7 +56,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
     let st = structure::structure(&p)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = io::raise(&p, &native)?;
-    let lowered = lower::lower(&lower::Parts {
+    let lowered = lower::lower_container(&lower::Parts {
         native: &native,
         p: &p,
         st: &st,
@@ -62,7 +66,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })?;
+    }, [0; 16], psv)?;
     let shader = HostShader {
         ray_queries: Default::default(),
         stage: HwStage::Cs,
@@ -92,6 +96,28 @@ const TABLE: &[u32] = &[
     0xFA00_0040,
 ];
 
+#[test]
+fn multisampled_texture_loads_and_sample_counts_validate_for_flat_and_array_views() {
+    for dim in [6, 7] {
+        let mut words = TABLE.to_vec();
+        words.extend([
+            0xF40C_0201, 0xFA00_0000, // load the SRV into s[8:15]
+            0x7E00_0280, // v0 = 0 (x)
+            0x7E02_0281, // v1 = 1 (y)
+            0x7E04_0282, // v2 = 2 (sample or array slice)
+            0x7E06_0283, // v3 = 3 (sample for the array)
+            0xF000_0100 | (dim << 3), 0x0002_0400, // image_load v4, v[0:...], s[8:15]
+            0xE070_0000, 0x8005_0400, // store v4 to the raw UAV
+            0x9385_FF0B, 0x0004_0010, // s_bfe_u32 s5, s11, 0x40010 (LAST_LEVEL)
+            0x8105_8105, // s_add_i32 s5, s5, 1: sample count
+            0x7E0A_0205, // v_mov_b32 v5, s5
+            0xE070_0004, 0x8005_0500, // store v5 after the sample
+            0xBF81_0000, // s_endpgm
+        ]);
+        build(&words, (8, 0)).expect("translates a multisampled SRV load and sample count");
+    }
+}
+
 /// Stores s4 and s5 at bytes 0 and 4 of the UAV.
 const STORE: &[u32] = &[
     0x7E08_0204, // v_mov_b32 v4, s4
@@ -102,6 +128,21 @@ const STORE: &[u32] = &[
     0x8005_0500,
     0xBF81_0000, // s_endpgm
 ];
+
+#[test]
+fn a_declared_msaa_array_can_query_layers_and_samples_without_a_load() {
+    let sizes = [
+        0xF40C_0201, 0xFA00_0000, // load the SRV into s[8:15]
+        0x8704_FF0C, 0x0000_1FFF, // s_and_b32 s4, s12, 0x1fff (last slice)
+        0x8104_8104, // s_add_i32 s4, s4, 1: layer count for a base slice of 0
+        0x9385_FF0B, 0x0004_0010, // s_bfe_u32 s5, s11, 0x40010 (LAST_LEVEL)
+        0x8105_8105, // s_add_i32 s5, s5, 1: sample count
+    ];
+    let mut psv = vec![0u8; 52];
+    psv[..4].copy_from_slice(&48u32.to_le_bytes());
+    psv.extend([1u32, 24, 3, 0, 0, 0, 8, 0].into_iter().flat_map(u32::to_le_bytes));
+    build_with_psv(&[TABLE, &sizes, STORE].concat(), (8, 0), &psv).expect("translates the MSAA dimensions query");
+}
 
 /// `GetDimensions` of a texture as the console compiler expands it, from
 /// the descriptor in s[8:15]: width in s4, height in s5, base level in s6.

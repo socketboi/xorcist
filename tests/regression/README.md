@@ -1,6 +1,6 @@
 # Регрессии Xorcist на Windows
 
-Из Developer PowerShell для Visual Studio с Rust toolchain проекта запустить `pwsh -File tests/regression/run.ps1`. `-List` показывает набор без компиляции. Сохранения, бинарники игры и console tooling не требуются. Кеш сборки задаётся обычным `CARGO_TARGET_DIR`, если он нужен.
+Из Developer PowerShell для Visual Studio с Rust toolchain проекта запустить `pwsh -File tests/regression/run.ps1`. `-List` показывает набор без компиляции. Сохранения, бинарники игры и GDKX не требуются. Кеш сборки задаётся обычным `CARGO_TARGET_DIR`, если он нужен.
 
 Набор проверяет реализованное поведение XMem, изоляцию при перепривязке, актуальность readback, барьеры и срок жизни алиасов и маскирование адресов DXR до завершения BLAS. Каждый фильтр обязан запустить хотя бы один тест. Ошибка Cargo или пустая выборка останавливает прогон.
 

@@ -419,6 +419,11 @@ impl Pending {
             let began = Instant::now();
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            if let Some(pipeline) = &made && !self.used.load(Ordering::Relaxed)
+                && (self.scene_input || super::library::wanted_early(&self.key))
+            {
+                pipeline.prepare_bindless_reads();
+            }
             made
         });
     }

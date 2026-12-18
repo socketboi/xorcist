@@ -7,6 +7,8 @@
 //! with the chain of work and waits each frame's present came out of.
 //! When no present comes for `XORCIST_TIMELINE_STALL` seconds (10; 0: never)
 //! while it records, what it has is written, `.stall` in the file's name.
+//! `XORCIST_TIMELINE_WORLD=1` records queue gaps and their preparation until
+//! the first host Present of at least 500 draws, with `XORCIST_BENCH_CSV` set.
 //!
 //! What is recorded while it runs, by every thread:
 //! - spans of ours ([`span`]): the title's calls, the submitting thread's
@@ -34,7 +36,7 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
+pub(crate) use record::{called, card_wait, host_presented, on, polled, presented, sent, ticks, title_thread, told};
 
 /// A dependency observed at this instant. The id is process-local.
 #[inline(always)]

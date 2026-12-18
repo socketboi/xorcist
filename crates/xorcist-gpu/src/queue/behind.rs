@@ -614,9 +614,7 @@ enum Ask {
     Value(crate::list::ValueWait, bool),
     Lists(Recordings),
     Open(std::sync::Arc<crate::list::OpenSubmission>),
-    RecordingRetired(u64),
-    ConditionalDepth(std::sync::Arc<crate::conditional_depth::Snapshot>),
-    MeshSnapshot(std::sync::Arc<crate::bindless_snapshot::Snapshot>),
+    Run(super::PendingRun),
     PreviousPresent(u64),
 }
 
@@ -637,8 +635,7 @@ impl Job {
             Job::Run(_, lists, _) | Job::Joined(_, lists, ..) => lists,
             _ => return None,
         };
-        lists.iter().filter(|list| list.mesh_continuation().is_none())
-            .filter_map(|list| list.host().pending_execution()).max()
+        super::prior_execution(lists)
     }
 }
 
@@ -655,11 +652,7 @@ impl Work for Job {
                 Some(Ask::MappingFollowup(*queue)),
             Job::Run(queue, ..) if queue.kind.is_some_and(crate::list::native_compute) && !queue.native_work_ready() =>
                 Some(Ask::NativeWorkAdmission(*queue)),
-            Job::Run(_, lists, _) | Job::Joined(_, lists, ..) => {
-                super::conditional_pending(lists).map(Ask::ConditionalDepth)
-                    .or_else(|| super::mesh_pending(lists).map(Ask::MeshSnapshot))
-                    .or_else(|| self.pending_recording().map(Ask::RecordingRetired))
-            }
+            Job::Run(_, lists, _) | Job::Joined(_, lists, ..) => super::pending_run(lists).map(Ask::Run),
             Job::Dma(queue, _) if !queue.native_work_ready() => Some(Ask::NativeWorkAdmission(*queue)),
             Job::GpuRemap(queue, _) if !queue.remap_ready() => Some(Ask::MappingAdmission(*queue)),
             Job::Present(packet, None) if !crate::gpu_va::mapping_ready(packet.shown.queue.id) =>
@@ -669,7 +662,7 @@ impl Work for Job {
             Job::Value(queue, wait) => Some(Ask::Value(*wait, queue.kind.is_some_and(crate::list::native_compute))),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             Job::Open(_, list) => Some(Ask::Open(list.clone())),
-            _ => self.pending_recording().map(Ask::RecordingRetired),
+            _ => None,
         }
     }
 
@@ -693,22 +686,11 @@ impl Work for Job {
 
     fn unfold(self) -> Vec<Self> {
         if let Job::Open(queue, ref recording) = self {
-            let (segments, closed) = recording.take();
+            let (parts, closed) = recording.take_parts();
             let mut work = Vec::new();
-            let mut prefix = Vec::new();
-            for (waits, segment) in segments {
-                if !waits.is_empty() {
-                    if !prefix.is_empty() {
-                        let order = (0..prefix.len()).collect();
-                        work.push(Job::Run(queue, std::mem::take(&mut prefix), order));
-                    }
-                    work.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
-                }
-                prefix.push(segment);
-            }
-            if !prefix.is_empty() {
-                let order = (0..prefix.len()).collect();
-                work.push(Job::Run(queue, prefix, order));
+            for (waits, lists, order) in parts {
+                work.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
+                work.push(Job::Run(queue, lists, order));
             }
             let count = work.iter().filter(|job| job.runs()).count() as u64;
             QUEUED.fetch_add(count, Relaxed);
@@ -788,7 +770,7 @@ impl Work for Job {
                 Reason::Recording
             }
             Ask::Wait(..) | Ask::MappingFollowup(..) | Ask::MappingAdmission(..) | Ask::NativeWorkAdmission(..) |
-            Ask::RecordingRetired(_) | Ask::NativeMapping(_) | Ask::ConditionalDepth(_) | Ask::MeshSnapshot(_) => Reason::Fence,
+            Ask::Run(_) | Ask::NativeMapping(_) => Reason::Fence,
             Ask::PreviousPresent(_) => Reason::Unknown,
             Ask::Open(..) => Reason::Recording,
             Ask::Value(..) => Reason::Value,
@@ -805,9 +787,7 @@ impl Work for Job {
             Ask::Value(wait, strict) => super::value_met(wait, *strict),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
             Ask::Open(recording) => recording.ready(),
-            Ask::RecordingRetired(number) => crate::host::submissions().1 >= *number,
-            Ask::ConditionalDepth(proof) => proof.ready(),
-            Ask::MeshSnapshot(proof) => proof.ready(),
+            Ask::Run(dependency) => dependency.ready(),
             Ask::PreviousPresent(id) => super::PresentOrder::ready(*id),
         }
     }

@@ -145,3 +145,71 @@ fn volume_samples_apply_all_three_packed_offsets() {
         }
     }
 }
+
+/// A point-filtered immediate sampler with Gen9 clamp-to-border on U and V.
+/// Compare explicit-LOD Gather with the hardware level-zero Gather at LOD 0.
+fn border_gather_program(border: u32) -> NativeProgram {
+    let mut words = vec![
+        0xBE81_0380, // high half of the title table address
+        0xF40C_0400, 0xFA00_0000, // Texture2D SRV into s[16:23]
+        0xF408_0300, 0xFA00_0020, // output buffer UAV into s[12:15]
+        0x7E1E_0280, // zero byte base for the output
+    ];
+    for (k, word) in [0x36, 0, 0, border << 30].into_iter().enumerate() {
+        words.extend([0xBE98_03FF + ((k as u32) << 16), word]);
+    }
+    for (case, (u, v, offset)) in [(0.0f32, 0.5f32, None), (0.0, 0.5, Some(1)), (1.0, 1.0, None)].into_iter().enumerate() {
+        if let Some(offset) = offset { words.extend([0x7E00_02FF, offset]); }
+        words.extend([0x7E02_02FF, u.to_bits(), 0x7E04_02FF, v.to_bits(), 0x7E06_0280]);
+        for (channel, dmask) in [1u32, 8].into_iter().enumerate() {
+            let ops = if offset.is_some() { [0x54, 0x57] } else { [0x44, 0x47] };
+            for (reference, op) in ops.into_iter().enumerate() {
+                words.extend([
+                    0xF000_0008 | (op << 18) | (dmask << 8),
+                    0x00C4_0A00 | u32::from(offset.is_none()),
+                ]);
+                for tap in 0..4u32 {
+                    let byte = ((case * 16 + channel * 8 + reference * 4) as u32 + tap) * 4;
+                    words.extend([0xE070_1000 | byte, 0x8003_000F | ((10 + tap) << 8)]);
+                }
+            }
+        }
+    }
+    words.push(0xBF81_0000);
+    NativeProgram { code: words.into_iter().flat_map(u32::to_le_bytes).collect(), ..program(false) }
+}
+
+#[test]
+fn explicit_lod_gather_keeps_border_taps_and_texel_offsets() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let texels = [[10.0, 0.0, 0.0, 20.0], [11.0, 0.0, 0.0, 21.0], [12.0, 0.0, 0.0, 22.0], [13.0, 0.0, 0.0, 23.0]];
+    for (adapter, warp) in [("WARP", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {adapter} device; skipped");
+            continue;
+        };
+        for border in 0..3 {
+            let (mut shader, _) = build_compute_shader(&border_gather_program(border)).expect("explicit Gather translates");
+            shader.static_samplers = shader.samplers.iter().map(|&words| super::StaticSampler::from_words(words)).collect();
+            assert_eq!(shader.static_samplers[0].address[..2], [4, 4]);
+            let (root, pso) = host.compute_pipeline(&shader).unwrap();
+            let output = host.dispatch(&root, &pso, &Dispatch {
+                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+                views: &[View::Texture(2, 2, &texels), View::RawUav(48)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            }).unwrap();
+            let footprint = [[None, Some(2), Some(0), None], [Some(2), Some(3), Some(1), Some(0)], [None, None, None, Some(3)]];
+            for (case, taps) in footprint.into_iter().enumerate() {
+                for (channel, component) in [0, 3].into_iter().enumerate() {
+                    let colour = if border == 2 || border == 1 && component == 3 { 1.0 } else { 0.0 };
+                    let expected = taps.map(|tap| tap.map_or(colour, |i| texels[i][component]).to_bits());
+                    let begin = case * 16 + channel * 8;
+                    assert_eq!(&output[0][begin + 4..begin + 8], &expected, "{adapter}, hardware Gather, border={border}, case={case}, component={component}");
+                    assert_eq!(&output[0][begin..begin + 4], &expected, "{adapter}, explicit Gather, border={border}, case={case}, component={component}");
+                }
+            }
+        }
+        eprintln!("{adapter}: explicit and hardware Gather matched all 72 border taps");
+    }
+}

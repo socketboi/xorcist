@@ -1,0 +1,487 @@
+diff --git a/crates/xorcist-gpu/src/draw.rs b/crates/xorcist-gpu/src/draw.rs
+index 1b08ba3a..6bb1d1ed 100644
+--- a/crates/xorcist-gpu/src/draw.rs
++++ b/crates/xorcist-gpu/src/draw.rs
+@@ -2273,6 +2273,53 @@ impl State {
+         }
+     }
+
++    fn bind_host_heaps(&mut self, list: &HostList) {
++        // Heaps first: a root signature with directly indexed heaps must be
++        // set after them, with both a view heap and a sampler heap bound.
++        if !self.host_heaps_set || self.host_heaps != self.heaps {
++            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
++            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
++            for &h in &self.heaps {
++                if h == 0 {
++                    continue;
++                }
++                let title_heap = crate::descriptor::heap(h as This);
++                if let Some(host_heap) = title_heap.host() {
++                    if title_heap.samplers() {
++                        sampler_heap = Some(host_heap.heap.clone());
++                    } else {
++                        view_heap = Some(host_heap.heap.clone());
++                    }
++                }
++            }
++            if view_heap.is_none() {
++                view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
++            }
++            if sampler_heap.is_none() {
++                sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
++            }
++            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
++            let mut n_heaps = 0;
++            if let Some(h) = view_heap {
++                list.keep(&h);
++                heaps[n_heaps] = Some(h);
++                n_heaps += 1;
++            }
++            if let Some(h) = sampler_heap {
++                list.keep(&h);
++                heaps[n_heaps] = Some(h);
++                n_heaps += 1;
++            }
++            if n_heaps > 0 {
++                // SAFETY: an open list and shader-visible heaps.
++                unsafe { list.list.SetDescriptorHeaps(&heaps[..n_heaps]) };
++            }
++            self.host_heaps = self.heaps;
++            self.host_heaps_set = true;
++            self.host_roots = [0; 2];
++        }
++    }
++
+     // The detiler binds a compute signature and replaces the shared PSO.
+     // Descriptor heaps and graphics root arguments are untouched.
+     fn mapped_detiles_replaced_pipeline(&mut self, list: &HostList) -> bool {
+@@ -2283,6 +2330,11 @@ impl State {
+         self.mapped_detiles_seen = count;
+         self.host_pipeline = 0;
+         self.host_roots[1] = 0;
++        if list.is_native_compute() && cfg!(feature = "diagnostics")
++            && crate::asked_for!("XORCIST_EXPERIMENTAL_MAPPED_TEXTURE_COPY")
++        {
++            self.host_heaps_set = false;
++        }
+         true
+     }
+
+@@ -3043,50 +3095,7 @@ impl State {
+             once!("a dispatch without a view heap that needs one gets the title's");
+             self.heaps[0] = heap;
+         }
+-        // Heaps first: a root signature with directly indexed heaps must be
+-        // set after them, with both a view heap and a sampler heap bound.
+-        if !self.host_heaps_set || self.host_heaps != self.heaps {
+-            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+-            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+-            for &h in &self.heaps {
+-                if h == 0 {
+-                    continue;
+-                }
+-                let title_heap = crate::descriptor::heap(h as This);
+-                if let Some(host_heap) = title_heap.host() {
+-                    if title_heap.samplers() {
+-                        sampler_heap = Some(host_heap.heap.clone());
+-                    } else {
+-                        view_heap = Some(host_heap.heap.clone());
+-                    }
+-                }
+-            }
+-            if view_heap.is_none() {
+-                view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned());
+-            }
+-            if sampler_heap.is_none() {
+-                sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
+-            }
+-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+-            let mut n_heaps = 0;
+-            if let Some(h) = view_heap {
+-                list.keep(&h);
+-                heaps[n_heaps] = Some(h);
+-                n_heaps += 1;
+-            }
+-            if let Some(h) = sampler_heap {
+-                list.keep(&h);
+-                heaps[n_heaps] = Some(h);
+-                n_heaps += 1;
+-            }
+-            if n_heaps > 0 {
+-                // SAFETY: an open list and shader-visible heaps.
+-                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
+-            }
+-            self.host_heaps = self.heaps;
+-            self.host_heaps_set = true;
+-            self.host_roots = [0; 2];
+-        }
++        self.bind_host_heaps(list);
+         // A mesh pipeline is not left bound under a pipeline of another
+         // kind (`crate::mesh_rest`); one the rest pipeline took the place of
+         // is bound again, with its root signature (and the topology, which a
+@@ -3095,7 +3104,7 @@ impl State {
+             list.leave_mesh();
+         }
+         self.rested(list);
+-        self.mapped_detiles_replaced_pipeline(list);
++        if self.mapped_detiles_replaced_pipeline(list) { self.bind_host_heaps(list); }
+         let root = p.root.as_raw() as usize;
+         if self.host_roots[usize::from(compute)] != root {
+             #[cfg(test)]
+@@ -3138,6 +3147,7 @@ impl State {
+             }
+             let made = self.tables(list, &t.tables, compute);
+             if self.mapped_detiles_replaced_pipeline(list) {
++                self.bind_host_heaps(list);
+                 // SAFETY: this is an open list and the main bind above holds
+                 // both objects. Compute root arguments are written below.
+                 unsafe {
+diff --git a/crates/xorcist-gpu/src/gpudetile.rs b/crates/xorcist-gpu/src/gpudetile.rs
+index 69f93eca..c1ba1a91 100644
+--- a/crates/xorcist-gpu/src/gpudetile.rs
++++ b/crates/xorcist-gpu/src/gpudetile.rs
+@@ -179,6 +179,10 @@ unsafe impl Sync for Detiler {}
+
+ /// Compiles [`SOURCE`] (`cs_5_1`, the root signature inside it) on `device`.
+ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
++    make_shader(device, SOURCE)
++}
++
++fn make_shader(device: &ID3D12Device, source: &str) -> windows::core::Result<Detiler> {
+     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+     use windows::Win32::Graphics::Direct3D::ID3DBlob;
+     let mut code: Option<ID3DBlob> = None;
+@@ -187,8 +191,8 @@ pub(crate) fn make(device: &ID3D12Device) -> windows::core::Result<Detiler> {
+     // pointers are ours.
+     let compiled = unsafe {
+         D3DCompile(
+-            SOURCE.as_ptr().cast(),
+-            SOURCE.len(),
++            source.as_ptr().cast(),
++            source.len(),
+             windows::core::s!("texture detile"),
+             None,
+             None,
+@@ -245,6 +249,17 @@ pub(crate) fn detiler() -> Option<&'static Detiler> {
+     .as_ref()
+ }
+
++fn guarded_detiler(device: &ID3D12Device) -> windows::core::Result<&'static Detiler> {
++    static GUARDED: OnceLock<windows::core::Result<Detiler>> = OnceLock::new();
++    GUARDED.get_or_init(|| {
++        let source = SOURCE
++            .replace("num32BitConstants=22, b0", "num32BitConstants=23, b0")
++            .replace("uint mip;", "uint mip; uint guard_at;")
++            .replace("if (id.x >= columns", "if (layout_data.Load(guard_at) != 0) return;\n    if (id.x >= columns");
++        make_shader(device, &source)
++    }).as_ref().map_err(Clone::clone)
++}
++
+ /// Where things lie in a texture's staging buffer on the card's way: the
+ /// tiled bytes at 0, the held levels' mask, the pattern tables, and the
+ /// buffer's bytes.
+@@ -405,6 +420,13 @@ pub(crate) fn record(
+     metadata: &ID3D12Resource,
+     linear: &ID3D12Resource,
+     jobs: &[Job],
++) {
++    record_with_guard(list, d, tiled, metadata, linear, jobs, None);
++}
++
++fn record_with_guard(
++    list: &ID3D12GraphicsCommandList, d: &Detiler, tiled: u64,
++    metadata: &ID3D12Resource, linear: &ID3D12Resource, jobs: &[Job], guard: Option<u32>,
+ ) {
+     use crate::host::transition;
+     // SAFETY: an open list; live buffers the caller keeps until the list
+@@ -416,6 +438,9 @@ pub(crate) fn record(
+         list.SetComputeRootShaderResourceView(1, tiled);
+         list.SetComputeRootUnorderedAccessView(2, linear.GetGPUVirtualAddress());
+         list.SetComputeRootShaderResourceView(3, metadata.GetGPUVirtualAddress());
++        if let Some(guard) = guard {
++            list.SetComputeRoot32BitConstant(0, guard, CONSTANTS as u32);
++        }
+         for job in jobs {
+             list.SetComputeRoot32BitConstants(0, CONSTANTS as u32, job.constants.as_ptr().cast(), 0);
+             list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+@@ -435,6 +460,7 @@ fn record_mapped(
+     metadata: &ID3D12Resource,
+     linear: &ID3D12Resource,
+     jobs: &[Job],
++    guard: Option<u32>,
+ ) -> windows::core::Result<()> {
+     let enhanced = list.list7().ok_or_else(windows::core::Error::empty)?;
+     let (tiled, offset) = match alias {
+@@ -450,7 +476,7 @@ fn record_mapped(
+         let scope = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+         let access = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+         crate::list::native_buffer_access(enhanced, tiled, scope, access, false);
+-        record(&list.list, d, tiled.GetGPUVirtualAddress() + offset, metadata, linear, jobs);
++        record_with_guard(&list.list, d, tiled.GetGPUVirtualAddress() + offset, metadata, linear, jobs, guard);
+         crate::list::native_buffer_access(enhanced, tiled, scope, access, true);
+     }
+     Ok(())
+@@ -539,6 +565,10 @@ pub(crate) fn upload_mapped(
+         .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+     let representation = representation.filter(|_| list.is_native_compute());
+     let predicate = representation.as_ref().and_then(|_| raw.bytes.checked_next_multiple_of(8));
++    let guard = predicate.and_then(|offset| u32::try_from(offset).ok())
++        .filter(|_| desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++            && mapped_guard_supported(&host.device, &desc));
++    let d = if guard.is_some() { guarded_detiler(&host.device)? } else { d };
+     let metadata_bytes = predicate.map_or(Some(raw.bytes), |offset| offset.checked_add(8))
+         .ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+     let (metadata, data) = host.upload_buffer(metadata_bytes).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+@@ -566,7 +596,9 @@ pub(crate) fn upload_mapped(
+         let address = unsafe { data.add(offset as usize).cast::<u64>() };
+         unsafe {
+             address.write(0);
+-            list.list.SetPredication(&metadata, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
++            if guard.is_none() {
++                list.list.SetPredication(&metadata, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
++            }
+         }
+         list.defer_detile(crate::gpu_va::DetileUse {
+             source: read.clone(), alias: alias.clone(), slice_offset: read.offset - source.offset,
+@@ -575,26 +607,30 @@ pub(crate) fn upload_mapped(
+             scratch: linear.clone(),
+         });
+     }
+-    record_mapped(list, d, &source, alias.as_deref(), &metadata, &linear, &jobs)?;
++    record_mapped(list, d, &source, alias.as_deref(), &metadata, &linear, &jobs, guard)?;
+     if alias.is_none() {
+         list.defer_native_read(read);
+     }
+-    // SAFETY: the detile leaves its output in COMMON. The caller has put the
+-    // destination texture in COPY_DEST. The list retains both resources.
+-    unsafe {
+-        for (subresource, footprint) in indices.into_iter().zip(footprints) {
+-            let source = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&linear),
+-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint } };
+-            let destination = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(texture),
+-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource } };
+-            list.list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
++    if let Some(guard) = guard {
++        publish_guarded(list, host, texture, &linear, &metadata, &jobs, &indices, mips, guard)?;
++    } else {
++        // SAFETY: the detile leaves its output in COMMON. The caller has put the
++        // destination texture in COPY_DEST. The list retains both resources.
++        unsafe {
++            for (subresource, footprint) in indices.into_iter().zip(footprints) {
++                let source = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&linear),
++                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint } };
++                let destination = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(texture),
++                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource } };
++                list.list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
++            }
++        }
++        if predicate.is_some() {
++            // SAFETY: the guest shader and following commands execute normally.
++            unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+         }
+-    }
+-    if predicate.is_some() {
+-        // SAFETY: the guest shader and following commands execute normally.
+-        unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+     }
+     list.keep(&metadata);
+     list.keep(&linear);
+@@ -602,6 +638,144 @@ pub(crate) fn upload_mapped(
+     Ok(())
+ }
+
++// Diagnostic opt-in for the typed publication contract. The production copy path
++// keeps its original SetPredication behaviour on unsupported descriptions.
++pub(crate) fn mapped_guard_supported(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT;
++    if !cfg!(feature = "diagnostics") || !crate::asked_for!("XORCIST_EXPERIMENTAL_MAPPED_TEXTURE_COPY")
++        || desc.Format != DXGI_FORMAT_R8G8B8A8_UINT
++        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
++        || desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++    {
++        return false;
++    }
++    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: desc.Format, ..Default::default() };
++    // SAFETY: the query fills the matching ABI structure.
++    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(),
++        size_of_val(&support) as u32) }.is_ok()
++        && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
++}
++
++const PUBLISH: &str = r#"
++[RootSignature("RootConstants(num32BitConstants=5,b0), SRV(t0), SRV(t1), DescriptorTable(UAV(u0))")]
++[numthreads(64,1,1)]
++void main(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= width || id.y >= height || metadata.Load(guard_at) != 0) return;
++    uint texel = linear_data.Load(base + id.y * pitch + id.x * 4);
++    destination[uint3(id.xy,0)] = (texel >> uint4(0,8,16,24)) & 255;
++}
++"#;
++
++const ARGUMENTS: &str = r#"
++cbuffer P:register(b0) { uint groups_x, groups_y, groups_z, guard_at, offset; }
++ByteAddressBuffer metadata : register(t0);
++RWByteAddressBuffer arguments : register(u0);
++
++[RootSignature("RootConstants(num32BitConstants=5,b0), SRV(t0), UAV(u0)")]
++[numthreads(1,1,1)]
++void main() {
++    uint count = metadata.Load(guard_at) == 0 ? groups_x : 0;
++    arguments.Store3(offset, uint3(count, groups_y, groups_z));
++}
++"#;
++
++fn publish_guarded(
++    list: &crate::host::HostList, host: &crate::host::Host, texture: &ID3D12Resource,
++    linear: &ID3D12Resource, metadata: &ID3D12Resource, jobs: &[Job], indices: &[u32], mips: u32, guard: u32,
++) -> windows::core::Result<()> {
++    use crate::host::transition;
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT;
++    static COPY: OnceLock<Option<Detiler>> = OnceLock::new();
++    let copy = COPY.get_or_init(|| make_shader(&host.device, &format!(
++        "cbuffer P:register(b0) {{uint width,height,base,pitch,guard_at;}}\n         ByteAddressBuffer linear_data:register(t0); ByteAddressBuffer metadata:register(t1);\n         RWTexture2DArray<uint4> destination:register(u0);\n{PUBLISH}")).ok())
++        .as_ref().ok_or_else(windows::core::Error::empty)?;
++
++    // SAFETY: the descriptor heap, input and output resources are retained on
++    // the sealed recording. No descriptors are overwritten on repeat Execute.
++    unsafe {
++        let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: indices.len() as u32,
++            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
++        })?;
++        let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        let mut cpu = heap.GetCPUDescriptorHandleForHeapStart();
++        let mut gpu = heap.GetGPUDescriptorHandleForHeapStart();
++        for &subresource in indices {
++            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++                Format: DXGI_FORMAT_R8G8B8A8_UINT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
++                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
++                        MipSlice: subresource % mips, FirstArraySlice: subresource / mips,
++                        ArraySize: 1, PlaneSlice: 0,
++                    },
++                },
++            };
++            host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, Some(&view), cpu);
++            cpu.ptr += step as usize;
++        }
++        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
++        let common = D3D12_RESOURCE_STATE_COMMON;
++        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++        let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
++        let dispatch = if crate::asked_for!("XORCIST_EXPERIMENTAL_MAPPED_TEXTURE_INDIRECT") {
++            static INIT: OnceLock<Option<Detiler>> = OnceLock::new();
++            let init = INIT.get_or_init(|| make_shader(&host.device, ARGUMENTS).ok())
++                .as_ref().ok_or_else(windows::core::Error::empty)?;
++            let argument = D3D12_INDIRECT_ARGUMENT_DESC {
++                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default()
++            };
++            let mut signature: Option<ID3D12CommandSignature> = None;
++            host.device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {
++                ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0,
++            }, None::<&ID3D12RootSignature>, &mut signature)?;
++            let signature = signature.ok_or_else(windows::core::Error::empty)?;
++            let args = host.uav_buffer_now(jobs.len() as u64 * 12)
++                .ok_or_else(windows::core::Error::empty)?;
++            list.list.ResourceBarrier(&[transition(&args, common, ua)]);
++            list.list.SetComputeRootSignature(&init.root);
++            list.list.SetPipelineState(&init.pso);
++            list.list.SetComputeRootShaderResourceView(1, metadata.GetGPUVirtualAddress());
++            list.list.SetComputeRootUnorderedAccessView(2, args.GetGPUVirtualAddress());
++            for (index, job) in jobs.iter().enumerate() {
++                let constants = [job.groups[0], job.groups[1], 1, guard, index as u32 * 12];
++                list.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
++                list.list.Dispatch(1, 1, 1);
++            }
++            list.list.ResourceBarrier(&[transition(&args, ua, indirect)]);
++            Some((signature, args))
++        } else {
++            None
++        };
++        list.list.ResourceBarrier(&[transition(texture, copy_dest, ua), transition(linear, common, read)]);
++        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
++        list.list.SetComputeRootSignature(&copy.root);
++        list.list.SetPipelineState(&copy.pso);
++        list.list.SetComputeRootShaderResourceView(1, linear.GetGPUVirtualAddress());
++        list.list.SetComputeRootShaderResourceView(2, metadata.GetGPUVirtualAddress());
++        for (index, job) in jobs.iter().enumerate() {
++            let c = job.constants;
++            let constants = [c[2], c[3], c[16], c[17], guard];
++            list.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
++            list.list.SetComputeRootDescriptorTable(3, gpu);
++            if let Some((signature, args)) = &dispatch {
++                list.list.ExecuteIndirect(signature, 1, args, index as u64 * 12, None::<&ID3D12Resource>, 0);
++            } else {
++                list.list.Dispatch(job.groups[0], job.groups[1], 1);
++            }
++            gpu.ptr += u64::from(step);
++        }
++        list.list.ResourceBarrier(&[transition(texture, ua, copy_dest), transition(linear, read, common)]);
++        if let Some((signature, args)) = &dispatch {
++            list.list.ResourceBarrier(&[transition(args, indirect, common)]);
++            list.keep(args);
++            list.keep(signature);
++        }
++        list.keep(&heap);
++    }
++    Ok(())
++}
++
+ /// Since the last frame-rate line: textures detiled on the card, their
+ /// dispatches, the bytes the PC copied into staging buffers whole for
+ /// them, and the microseconds that copying took; textures whose staging
+diff --git a/crates/xorcist-gpu/src/resource.rs b/crates/xorcist-gpu/src/resource.rs
+index e2efdf7d..f0b0cc99 100644
+--- a/crates/xorcist-gpu/src/resource.rs
++++ b/crates/xorcist-gpu/src/resource.rs
+@@ -2705,7 +2705,13 @@ pub(crate) fn host_waits(this: This) -> bool {
+ /// `make` says so. `None` for buffers and for textures the host refuses.
+ #[cfg(windows)]
+ fn hosted(this: This, make: bool) -> Option<Made> {
+-    hosted_with(this, make, try_host_texture).ok().flatten()
++    hosted_with(this, make, |desc, state, clear, reserved, alias| {
++        let mut desc = *desc;
++        if !reserved && alias.is_none() && mapped_texture(this).is_some() {
++            allow_mapped_publication(&mut desc);
++        }
++        try_host_texture(&desc, state, clear, reserved, alias)
++    }).ok().flatten()
+ }
+
+ /// The allocation is still eligible after the renderer's memory cooldown.
+@@ -6332,10 +6338,28 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+ pub(crate) fn volatile_texture(this: This) -> Option<std::sync::Arc<HostTexture>> {
+     use windows::Win32::Graphics::Direct3D12::*;
+     let state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+-    let texture = host_texture(&resource(this).desc, state, std::ptr::null())?;
++    let mut desc = resource(this).desc;
++    if mapped_texture(this).is_some() {
++        allow_mapped_publication(&mut desc);
++    }
++    let texture = host_texture(&desc, state, std::ptr::null())?;
+     Some(std::sync::Arc::new(HostTexture::new(texture, state)))
+ }
+
++#[cfg(windows)]
++fn allow_mapped_publication(desc: &mut ResourceDesc) {
++    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
++    if desc.flags & 0xf != 0 { return; }
++    let Some(host) = crate::host::host() else { return };
++    let mut probe = *desc;
++    probe.format = pc_format(probe.format);
++    // SAFETY: ResourceDesc uses the PC descriptor layout.
++    let probe = unsafe { &*(&raw const probe).cast::<D3D12_RESOURCE_DESC>() };
++    if crate::gpudetile::mapped_guard_supported(&host.device, probe) {
++        desc.flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
++    }
++}
++
+ /// A title texture's host copy if it is made; not made here.
+ #[cfg(windows)]
+ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {

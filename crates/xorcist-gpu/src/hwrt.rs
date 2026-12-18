@@ -2080,15 +2080,16 @@ struct ScratchPool {
 unsafe impl Send for ScratchPool {}
 
 /// CPU-cached linear-probing BLAS remap hash table (`console_va -> host_va`).
-/// Rebuilt in cached RAM only when `as_map_version` changes, then copied
-/// sequentially (write-only) into each TLAS upload buffer with zero WC reads.
+/// Copied sequentially into each TLAS upload buffer with zero WC reads.
+/// Only recordings and TLASes own the snapshot. An outdated CPU cache
+/// cannot pin the BLASes after their addresses are removed from the maps.
 #[derive(Default)]
 struct CachedBlasTable {
     version: u64,
     cap: u32,
     entries: Vec<[u64; 2]>,
     /// The buffers of the BLASes in `entries`.
-    refs: Option<Arc<BlasRefs>>,
+    refs: Weak<BlasRefs>,
 }
 
 struct DecodedIb {
@@ -3079,7 +3080,8 @@ impl HwRtManager {
                 alloc_size,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            )).ok()?;
+            )).inspect_err(|error| tracing::warn!(%error, console_va, alloc_size, ?kind,
+                "host acceleration result allocation failed")).ok()?;
             crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
             name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
             // SAFETY: live resource.
@@ -3112,17 +3114,17 @@ impl HwRtManager {
 
     /// Populates `dst_ptr` (write-combined `UPLOAD` buffer of `cap` `[u64; 2]`
     /// slots) with a linear-probing `console_blas_va -> host_blas_va` hash
-    /// table. Rebuilds the table in cached CPU RAM only when `as_map_version`
-    /// changes, then issues one sequential write-only `memcpy` into WC memory.
+    /// table. Reuses the table in cached CPU RAM while the map version and
+    /// snapshot still match, then issues one write-only `memcpy` into WC memory.
     /// The BLASes the table names ([`BlasRefs`]).
     fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
-        let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
-        if cached.version != ver
-            || cached.cap != cap
-            || cached.entries.len() != cap as usize
-            || cached.refs.is_none()
+        let ver = self.as_map_version.load(Ordering::Acquire);
+        let refs = if cached.version == ver && cached.cap == cap
+            && let Some(refs) = cached.refs.upgrade()
         {
+            refs
+        } else {
             // Those waiting for their build, and those evicted (#3706):
             // host address 0, masked; an evicted one named is marked, and
             // built again.
@@ -3150,17 +3152,15 @@ impl HwRtManager {
             cached.entries = entries;
             cached.version = ver;
             cached.cap = cap;
-            // The snapshot it replaces may still be held by TLASes: retired
-            // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, slots })) {
-                retire(old);
-            }
-        }
+            let refs = Arc::new(BlasRefs { held, slots });
+            cached.refs = Arc::downgrade(&refs);
+            refs
+        };
         // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
         unsafe {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
         }
-        cached.refs.clone().unwrap_or_default()
+        refs
     }
 
     /// What top levels submitted from `list` on may name at these console addresses: from when
@@ -4399,8 +4399,8 @@ impl HwRtManager {
                     fail(format_args!("TLAS {:#x} cannot allocate {ibytes} bytes for instance remap", b.dest_va));
                 };
                 // Snapshot-at-submit hash table of all currently live BLAS mappings!
-                // Rebuilt in cached CPU RAM only when `as_map_version` changes and
-                // sequentially copied into the upload chunk (zero WC memory reads).
+                // Reused in cached CPU RAM while the snapshot is still live,
+                // then copied into the upload chunk (zero WC memory reads).
                 let approx_blas = self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len()
                     + self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.len()
                     + self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
@@ -4895,8 +4895,24 @@ unsafe fn native_copy_as(
     }
 }
 
+static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
+
+/// Scratch and feedback buffers already returned by their recording.
+/// Only inspect an initialized manager, since its own allocations can retry.
+pub(crate) fn release_idle_leases() -> u64 {
+    let Some(mgr) = MGR.get().and_then(Option::as_ref) else { return 0 };
+    let mut bytes = 0;
+    for pool in [&mgr.leases, &mgr.readbacks] {
+        let Ok(mut pool) = pool.try_lock() else { continue };
+        bytes += std::mem::take(&mut pool.free_bytes);
+        let idle = std::mem::take(&mut pool.free);
+        drop(pool);
+        drop(idle);
+    }
+    bytes
+}
+
 fn manager() -> Option<&'static HwRtManager> {
-    static MGR: OnceLock<Option<HwRtManager>> = OnceLock::new();
     MGR.get_or_init(|| {
         let host = host()?;
         if !supported(&host.device) {

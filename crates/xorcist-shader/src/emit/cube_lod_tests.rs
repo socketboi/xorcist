@@ -108,13 +108,17 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
         MaxAnisotropy: 1,
         ..Default::default()
     };
+    let biased = D3D12_SAMPLER_DESC {
+        MipLODBias: 1.0,
+        ..sampler
+    };
     for (name, warp) in [("WARP", true), ("hardware", false)] {
         let Ok(host) = Host::new(warp) else {
             eprintln!("no SM 6.6 {name} device; skipped");
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).unwrap();
-        let out = host
+        let dispatch = |sampler| host
             .dispatch(
                 &root,
                 &pso,
@@ -132,8 +136,15 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
                 },
             )
             .unwrap();
+        let out = dispatch(sampler);
         let levels: Vec<_> = out[0].iter().copied().map(f32::from_bits).collect();
         let expected = cases.map(|(_, _, _, mip)| mip);
         assert_eq!(levels.as_slice(), expected, "{name}");
+        let out = dispatch(biased);
+        // The instruction's clamp covers the final biased LOD. Applying it
+        // to the raw footprint and then sampling that level adds bias again.
+        let clamped = [5, 6, 7].map(|i| f32::from_bits(out[0][i]));
+        eprintln!("{name} Cube SampleGrad with bias and per-sample clamp {clamped:?}");
+        assert_eq!(clamped, [3.0, 5.0, 2.0], "{name}");
     }
 }

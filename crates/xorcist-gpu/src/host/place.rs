@@ -301,14 +301,14 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>, forwa
     join_ranges(&mut ranges, []);
     runs.iter().enumerate().any(|(n, list)| {
         list.deferred().copies.iter().enumerate().any(|(i, step)| match step {
-            &Step::Copy(_, src, len) | &Step::ExactCopy(_, src, len) => touches(&ranges, src, src + len),
+            &Step::Copy(_, src, len) | &Step::ExactCopy(_, src, len, _) => touches(&ranges, src, src + len),
             &Step::Fill(_, src, len, _) => !forwarded(forwards, n, i) && touches(&ranges, src, src + len),
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
             }
             &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to), _) => touches(&ranges, *from, *to),
+            Step::Host(_, (from, to), ..) => touches(&ranges, *from, *to),
             Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
             _ => false,
         })
@@ -350,7 +350,7 @@ pub(super) fn forwards(written: &[(usize, usize)], runs: &[&HostList]) -> Vec<Fo
         for (i, step) in list.deferred().copies.iter().enumerate() {
             match step {
                 &Step::Fill(_, src, len, _) => found.extend(standing.fill((n, i), src, len)),
-                &Step::Copy(dst, _, len) | &Step::ExactCopy(dst, _, len) => standing.written(dst, len),
+                &Step::Copy(dst, _, len) | &Step::ExactCopy(dst, _, len, _) => standing.written(dst, len),
                 Step::Placed(p) => {
                     let known = p.from.is_some() || !touches(written, p.src, p.src + p.len);
                     standing.copy((n, i), p.dst, p.len, known);

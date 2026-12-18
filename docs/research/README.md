@@ -14,20 +14,10 @@ Some shader resource indices depend on values the GPU computes during execution.
 
 The resource lifetime experiment varies the release point of D3D12 resources and measures upload, copy, readback and memory pressure separately. The [resource lifetime notes](resource-retention.md) describe how to reproduce the experiment with synthetic resources.
 
-## Radeon mesh pipelines and world rendering
-
-A controlled mesh pipeline test used identical DXIL, a serialized root signature and pipeline state on Radeon 780M and WARP. Changing the shader's diagnostic status report to an unsigned maximum preserved misses across later hits. Both adapters created the revised pipeline and returned the same 256 texels. The installed Gen9 compiler and Windows DXC supplied independent opcode checks. Xorcist uses Windows D3D12 at runtime.
-
-The renderer waits for required PSOs through the existing pipeline scheduler. Required GPU allocations can retry once after releasing fence-eligible resources and idle pool backing. The Radeon release check recorded two consecutive world frames with native DXR, successful presents and zero reported drops. The first frame showed black and the second showed a uniform overlay. The following frame stopped on an unresolved cube descriptor. Visible scene lighting and response to movement and camera input remain open.
-
-The synthetic checks exercise descriptor status reporting, early depth/stencil and bounded staging without title data.
-
-```powershell
-cargo test --locked -p xorcist-shader --lib --features host sampled_marks
-cargo test --locked -p xorcist-gpu --lib pressured_staging_growth
-cargo test --locked -p xorcist-gpu --lib a_pipeline_whose_compile_was_put_off
-```
-
 ## Block-compressed textures
 
 The BCPack decoder has independent parity tests built from synthetic streams, with cases for strip boundaries, fragment resets and malformed input. Some additional cases require local format tables. See the [third-party notices](../bcpack-third-party.md) for attribution.
+
+## NPU and matrix accelerators
+
+The [NPU research notes](NPU-OFFLOAD.md) compare the previous XDNA experiments, identify exact replay workloads, and document the independent CPU, D3D12 and XRT benchmark.

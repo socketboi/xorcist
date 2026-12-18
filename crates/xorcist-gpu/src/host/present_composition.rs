@@ -1,4 +1,4 @@
-//! Gen9 PresentX names committed swap resources (Gen9 reference tooling, PresentX
+//! Gen9 PresentX names committed swap resources (GDKX 261000, PresentX
 //! Remarks and Frame scheduling and presentation, Initialization). Keep
 //! eligible colour resources in one NT-shareable display allocation so a
 //! later presentation route can track availability of the actual resource.

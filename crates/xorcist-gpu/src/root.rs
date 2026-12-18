@@ -398,6 +398,24 @@ impl Reference {
     pub(crate) fn is_same_object(&self, this: This) -> bool {
         self.0 == this as usize
     }
+
+    pub(crate) fn checksum(&self) -> Option<String> {
+        checksum(self.0 as This)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn checksum(this: This) -> Option<String> {
+    let mut vtable = [0; size_of::<usize>()];
+    if this.is_null() || !crate::host::read_into(this.cast(), &mut vtable)
+        || usize::from_ne_bytes(vtable) != FUNCTIONS.0.as_ptr() as usize
+    {
+        return None;
+    }
+    // SAFETY: the live object uses the root signature vtable.
+    let root = unsafe { &*this.cast::<RootSignature>() };
+    let blob = xorcist_shader::Container::parse(&root.blob).ok()?;
+    Some(blob.digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(windows)]

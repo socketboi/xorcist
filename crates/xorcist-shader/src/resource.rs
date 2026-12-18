@@ -157,6 +157,8 @@ pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
     /// every global memory access (`global_*`, with per-lane offsets).
     pub scalar: Vec<(Site, Address)>,
+    /// Gen9 FSSM texture SRV load offsets and view kinds, sorted by offset.
+    pub(crate) texture_view_loads: Vec<(usize, u32)>,
     pub descriptors: Vec<Descriptor>,
     /// Direct descriptor sources with a draw-evaluable index.
     pub root_indexed_views: Vec<RootIndexedView>,
@@ -171,6 +173,13 @@ pub struct Resources {
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
     pub bvh: Vec<(Site, BvhNodes)>,
+}
+
+impl Resources {
+    pub(crate) fn texture_view_at(&self, offset: usize) -> Option<u32> {
+        let index = self.texture_view_loads.binary_search_by_key(&offset, |&(at, _)| at).ok()?;
+        Some(self.texture_view_loads[index].1)
+    }
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
@@ -220,6 +229,18 @@ pub fn track(
     stage: HwStage,
     lanes: Option<&Structured>,
 ) -> Result<Resources, ShaderError> {
+    track_projected(p, layout, stage, lanes, Waterfall::default())
+}
+
+/// Rediscover all descriptor sources on the lowered control graph. The
+/// supplied proof covers only retries already projected out of that graph.
+pub(crate) fn track_projected(
+    p: &Program,
+    layout: &[RootParam],
+    stage: HwStage,
+    lanes: Option<&Structured>,
+    projection: Waterfall,
+) -> Result<Resources, ShaderError> {
     let t = Tracer::new(p, layout, stage, lanes)?;
     let mut out = Resources {
         params: p
@@ -230,6 +251,7 @@ pub fn track(
                 Some((v, param, dword))
             })
             .collect(),
+        waterfall: projection,
         ..Resources::default()
     };
     // Group accesses in the same loop so a shared mask can select several
@@ -368,6 +390,11 @@ pub fn track(
     for (block, (accesses, mut reads)) in first_lane_at {
         reads.sort_unstable();
         reads.dedup();
+        if out.waterfall.compares.iter().any(|&(b, _)| b == block)
+            && reads.iter().all(|read| out.waterfall.reads.contains(read))
+        {
+            continue;
+        }
         let proof = t
             .waterfall(block, &accesses, &reads)
             .map_err(|what| ShaderError::Unsupported {
@@ -382,6 +409,12 @@ pub fn track(
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
+        if out.waterfall.compares.iter().any(|&(b, _)| b == block)
+            && reads.iter().all(|read| out.waterfall.reads.contains(read))
+            && loads.iter().all(|load| out.waterfall.loads.contains(load))
+        {
+            continue;
+        }
         // Where the per-lane form cannot follow the loop, its exact shape
         // still proves it ([`Tracer::waterfall_shape`]).
         let proof = t
@@ -1287,7 +1320,17 @@ impl<'a> Tracer<'a> {
             // Read from the first active lane, as a waterfall loop does: the
             // dwords each lane holds.
             let lanes: Vec<Term> = sources.into_iter().map(Term::Value).collect();
-            return self.per_lane(&lanes, joins, known);
+            let count = known.len();
+            if let Some(site) = self.at.get() {
+                let reads: Vec<_> = words.iter().filter_map(|word| match *word {
+                    Term::Value(value) => Some(value),
+                    Term::Const(_) => None,
+                }).collect();
+                known.extend(self.waterfall_entry(site, &reads).map(|mask| (mask, true)));
+            }
+            let source = self.per_lane(&lanes, joins, known);
+            known.truncate(count);
+            return source;
         }
         if words.iter().any(|w| read(w).is_some()) {
             return Err("a descriptor partly read from the first lane");
@@ -2139,6 +2182,35 @@ impl<'a> Tracer<'a> {
             stack.extend(self.p.blocks[x].exit.successors());
         }
         false
+    }
+
+    /// A proved retry can only remove lanes from its entry EXEC. The
+    /// descriptor writes before the loop may still be guarded by that
+    /// original mask, even after the loop's mask has become a PHI.
+    fn waterfall_entry(&self, (b, access): Site, reads: &[Value]) -> Option<Bool> {
+        let lanes = self.lanes?;
+        let block = &self.p.blocks[b];
+        if block.preds.len() != 2 {
+            return None;
+        }
+        let back = block.preds.iter().position(|&pred| pred == b)?;
+        let exec = |inst: &Inst| {
+            let high = if self.p.wave64 { Some(inst.read(Reg::S(EXEC + 1))?) } else { None };
+            lanes.mask_bits(inst.read(Reg::S(EXEC))?, high)
+        };
+        let first = self.def(*reads.first()?)?;
+        let (crate::structure::Atom::Phi(phi), Bool::FALSE, Bool::TRUE) = lanes.bools.node(exec(first)?)? else {
+            return None;
+        };
+        if !block.phis.iter().any(|entry| entry.value == phi) {
+            return None;
+        }
+        let masks = lanes.phi_masks.get(&phi)?;
+        if *masks.get(back)? != exec(block.insts.last()?)? {
+            return None;
+        }
+        self.waterfall(b, &[access], reads).ok()?;
+        masks.get(1 - back).copied()
     }
 
     /// Prove a single-block waterfall at the descriptor access. In each

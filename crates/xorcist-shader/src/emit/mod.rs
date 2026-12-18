@@ -147,7 +147,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use shader::SPARSE_MISS_SHIFT;
+pub use shader::{SPARSE_MISS_SHIFT, sparse_provenance_on};
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -700,6 +700,8 @@ pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link
 mod water_tile_append;
 #[cfg(any(test, feature = "diagnostics"))]
 pub mod wave_cfg;
+#[cfg(not(any(test, feature = "diagnostics")))]
+mod wave_cfg;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
@@ -707,9 +709,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let mut native = crate::native_programs(dxil.data)?
+    let (mut native, texture_view_loads) = crate::native::native_programs_with_texture_views(dxil.data)?
         .into_iter()
-        .find(|p| {
+        .find(|(p, _)| {
             matches!(
                 p.stage,
                 HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
@@ -726,7 +728,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let mut res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    res.texture_view_loads = texture_view_loads;
     let io = io::raise(&p, &native)?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
@@ -912,6 +915,14 @@ fn emit_strict(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("XORCIST_WAVE_WHY").is_some();
+        if lower::pair::pair_allowed()
+            && let Some(shader) = wave_cfg::paired_compute(c, native, p, &res.texture_view_loads)?
+        {
+            if why {
+                eprintln!("WAVE64 paired Wave32: one logical wave with proved group synchronisation");
+            }
+            return Ok(shader);
+        }
         if why {
             // (the digest names the program in `scene_kernel` below)
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
@@ -2519,9 +2530,9 @@ mod tests {
     /// `XORCIST_EXACT64_SHADERS` or the bench folder's `<hash>.compute.cdxil`; skipped without.
     #[test]
     fn refused_programs_fold_with_ordered_lds() {
-        let Some(dir) = std::env::var_os("XORCIST_EXACT64_SHADERS").map(std::path::PathBuf::from) else {
-            return;
-        };
+        let dir = std::env::var_os("XORCIST_EXACT64_SHADERS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Xorcist\target\bench\shaders"));
         for hash in ["71883e40620a567a", "7168dd781ca7efb9", "34992f2b65a789a5"] {
             let Ok(bytes) = std::fs::read(dir.join(format!("{hash}.compute.cdxil"))) else {
                 eprintln!("no {hash}; skipped");

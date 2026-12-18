@@ -1,4 +1,4 @@
-# Xorcist
+# xorcist
 
 <img src="apps/xorcist/assets/xorcist.png" width="144" height="144" alt="Xorcist logo">
 

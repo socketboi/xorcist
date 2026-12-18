@@ -206,6 +206,44 @@ impl Host {
         Self::new(warp_only())
     }
 
+    fn configure_diagnostics() -> Result<(), String> {
+        // Enabling the debug layer after creating a D3D12 device removes
+        // that device, including when WARP follows a hardware adapter.
+        static CONFIGURED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        CONFIGURED.get_or_init(|| {
+            #[cfg(test)]
+            if dispatch_dred() {
+                enable_dispatch_dred();
+            }
+            #[cfg(test)]
+            let gbv = dispatch_gpu_validation();
+            #[cfg(not(test))]
+            let gbv = false;
+            // `XORCIST_D3D12_DEBUG`: the debug layer, whose messages a
+            // refused pipeline's error then carries.
+            if gbv || std::env::var_os("XORCIST_D3D12_DEBUG").is_some() {
+                let mut debug: Option<ID3D12Debug> = None;
+                // SAFETY: the output pointer names a live option of the requested interface type.
+                let ready = unsafe { D3D12GetDebugInterface(&mut debug) };
+                if gbv {
+                    ready.map_err(err)?;
+                    let debug = debug.ok_or("no D3D12 debug layer for GPU-based validation")?;
+                    let validation = debug.cast::<ID3D12Debug1>().map_err(err)?;
+                    // SAFETY: both debug interfaces are live and device creation follows configuration.
+                    unsafe {
+                        debug.EnableDebugLayer();
+                        validation.SetEnableGPUBasedValidation(true);
+                    }
+                    eprintln!("shader host GPU-based validation enabled before device creation");
+                } else if ready.is_ok() && let Some(debug) = debug {
+                    // SAFETY: the debug interface is live and no device has been made by this harness yet.
+                    unsafe { debug.EnableDebugLayer() };
+                }
+            }
+            Ok(())
+        }).clone()
+    }
+
     /// The card `hardware_adapter` takes (else the default hardware adapter), or WARP
     /// when explicitly requested. A software-only test run excludes hardware checks.
     pub fn new(warp: bool) -> Result<Self, String> {
@@ -213,32 +251,9 @@ impl Host {
         if !warp && warp_only() {
             return Err("only the WARP backend was requested".into());
         }
-        #[cfg(test)]
-        if dispatch_dred() {
-            enable_dispatch_dred();
-        }
-        #[cfg(test)]
-        let gbv = dispatch_gpu_validation();
-        #[cfg(not(test))]
-        let gbv = false;
+        Self::configure_diagnostics()?;
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `XORCIST_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if gbv || std::env::var_os("XORCIST_D3D12_DEBUG").is_some() {
-                let mut debug: Option<ID3D12Debug> = None;
-                let ready = D3D12GetDebugInterface(&mut debug);
-                if gbv {
-                    ready.map_err(err)?;
-                    let debug = debug.ok_or("no D3D12 debug layer for GPU-based validation")?;
-                    let validation = debug.cast::<ID3D12Debug1>().map_err(err)?;
-                    debug.EnableDebugLayer();
-                    validation.SetEnableGPUBasedValidation(true);
-                    eprintln!("shader host GPU-based validation enabled before device creation");
-                } else if ready.is_ok() && let Some(debug) = debug {
-                    debug.EnableDebugLayer();
-                }
-            }
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
@@ -321,6 +336,10 @@ impl Host {
     #[cfg(test)]
     pub fn adapters() -> Vec<(String, Self)> {
         let mut out = Vec::new();
+        if let Err(error) = Self::configure_diagnostics() {
+            eprintln!("could not configure D3D12 diagnostics: {error}");
+            return out;
+        }
         if warp_only() {
             if let Ok(h) = Self::new(true) {
                 out.push(("WARP".into(), h));
@@ -1267,6 +1286,9 @@ fn transition(
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// An RGBA32F texture SRV with consecutive mip levels (width, height,
+    /// mip count, texels from mip zero onwards).
+    TextureMips(u32, u32, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
     /// An RGBA32F cube-array SRV (face size, cubes, texels per cube as `Cube`).
@@ -1697,7 +1719,7 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) => {
+                    View::Texture(..) | View::TextureMips(..) | View::Cube(..) | View::CubeArray(..) => {
                         let cube_srv = |mips: u16| {
                             Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
                                 Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -1713,6 +1735,7 @@ impl Host {
                         };
                         let (w, h, mut texels, faces, mips, srv) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1, None),
+                            View::TextureMips(w, h, mips, t) => (w, h, t, 1, mips, None),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips, cube_srv(mips)),
                             View::CubeArray(n, cubes, t) => (
                                 n,

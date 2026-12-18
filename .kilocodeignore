@@ -1,0 +1,36 @@
+# Kilo also applies .gitignore. These rules cover local files that can
+# otherwise appear alongside the source and documentation.
+
+# Build output, dependency caches and local SDK installations.
+target/
+.cache/
+.kilo/
+/D3D12/
+/GDK/
+/GDKX/
+/Microsoft GDK/
+/Microsoft GDKX/
+
+# Diagnostics and generated reports.
+*.log.*
+*.trace
+*.jsonl
+*.ndjson
+*.etl.*
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+
+# Local configuration and credentials, including in nested directories.
+.env
+.env.*
+*.local.toml
+xorcist.toml
+xorcist.toml
+*.pfx
+*.pem
+*.key
+
+# Dependency lockfiles are generated.
+Cargo.lock

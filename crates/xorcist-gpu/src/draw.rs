@@ -59,6 +59,8 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::{HostPipeline, RootViewBinding};
 
+pub(crate) mod closed;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 #[derive(Clone)]
 pub(crate) struct TablePlan {
@@ -704,6 +706,8 @@ pub(crate) struct State {
     conditional_depth: Option<std::sync::Arc<crate::conditional_depth::Snapshot>>,
     conditional_draw_recorded: bool,
     pub(crate) bindless_checkpoint: bool,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) closed_measure_kind: Option<usize>,
     /// Keep a refused recording at its original FIFO turn even when its
     /// shader cannot use an ordered selector readback.
     pub(crate) bindless_cut: bool,
@@ -719,6 +723,8 @@ pub(crate) struct State {
     selector_raw_views: std::collections::BTreeMap<u32, std::sync::Arc<crate::bindless_snapshot::BoundRawView>>,
     track_selector_constants: bool,
     track_selector_raw_views: bool,
+    #[cfg(feature = "diagnostics")]
+    pass_inputs: Vec<(&'static crate::capture::pass::Request, crate::capture::pass::BoundInput)>,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
     shading_rate: Option<u32>,
@@ -859,27 +865,28 @@ impl Drop for State {
 }
 
 impl State {
+    pub(crate) fn can_share_guarded_graphics_fence(&self) -> bool {
+        crate::pipeline::host_pipeline(self.pipeline as This)
+            .is_some_and(|pipeline| pipeline.stages.iter().all(|stage| !closed::has_untracked_effects(stage)))
+    }
+
     #[cfg(test)]
     pub(crate) fn test_keep_dynamic(&mut self, heap: usize, id: u64, first: u32, n: u32) {
         self.dynamic.push((heap, id, first, n));
     }
 
-    /// Whether this draw may be split at its selector prefix. Thin cannot cut the queue; Direct
-    /// can, on either console: the selectors are descriptor words a shader reads from memory the
-    /// GPU wrote, which the Series S and the Series X read the same way (the consoles differ in
-    /// memory size and tile layout, not in what a descriptor index means).
-    pub(crate) fn checkpoint_draw(&self, mesh: bool) -> bool {
-        let direct = !crate::list::thin::on();
-        direct || mesh && crate::pipeline::host_pipeline(self.pipeline as This)
-            .is_some_and(|p| self.checkpoint_pipeline(p, mesh, false))
+    /// Direct and the Thin back list both seal a selector prefix on their
+    /// native queue. Check the pipeline actually selected for the Draw below.
+    pub(crate) fn checkpoint_draw() -> bool {
+        !crate::list::thin::on() || crate::queue::cuts()
     }
 
-    fn checkpoint_pipeline(&self, pipeline: &HostPipeline, mesh: bool, direct: bool) -> bool {
+    fn checkpoint_pipeline(&self, pipeline: &HostPipeline, mesh: bool) -> bool {
         if pipeline.mesh != mesh || pipeline.compute { return false }
         pipeline.stages.iter().all(|stage| {
             let translated = stage.translated();
-            let eligible = !translated.writes || direct && self.checkpoint_uavs(pipeline, stage);
-            if direct && !eligible {
+            let eligible = !translated.writes || self.checkpoint_uavs(pipeline, stage);
+            if !eligible {
                 tracing::debug!(target: "xorcist_gpu::htile_binding", shader = %stage.shader.hash,
                     stores_by_address = translated.stores_by_address, root_uavs = ?stage.root_uavs.len(),
                     indexed = ?translated.host.root_indexed_views, ambient = stage.shader.ambient.is_some(),
@@ -918,6 +925,11 @@ impl State {
             .filter(|&address| address != 0)
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn trace_graphics_root(&self) -> Option<String> {
+        self.guest_root_signatures[0].as_ref().and_then(crate::root::Reference::checksum)
+    }
+
     pub(crate) fn draw_bindings(&self) -> Self {
         let mut state = Self::default();
         state.pipeline = self.pipeline;
@@ -951,6 +963,10 @@ impl State {
 
     pub(crate) fn take_selector_stages(&mut self) -> Vec<crate::bindless_snapshot::SelectorStage> {
         std::mem::take(&mut self.selector_stages)
+    }
+
+    fn recording_selector_prefix(&self) -> bool {
+        self.bindless_checkpoint && self.bindless_proof.is_none() && !self.bindless_guards.is_empty()
     }
 
     pub(crate) fn selector_heap(&self) -> &crate::descriptor::Heap {
@@ -2751,6 +2767,8 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+            #[cfg(feature = "diagnostics")]
+            crate::resource::trace_depth_view(record.resource, depth, "bound DSV");
             let texture = crate::resource::host_resource(record.resource)?;
             let desc = record.depth_desc();
             self.depth = record.resource as usize;
@@ -2857,9 +2875,11 @@ impl State {
         crate::draw::blend_factor(list, factor);
     }
 
-    pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+    pub(crate) fn set_stencil_ref(&mut self, list: Option<&HostList>, reference: u32) {
         self.stencil = Some(reference);
-        crate::draw::stencil_ref(list, reference);
+        if let Some(list) = list {
+            crate::draw::stencil_ref(list, reference);
+        }
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
@@ -3247,8 +3267,8 @@ impl State {
         let Some(p) = probe.or(masked).or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
-        if self.bindless_checkpoint && crate::pipeline::gpu_bounds_enabled() {
-            self.bindless_checkpoint = self.checkpoint_pipeline(p, mesh, true);
+        if self.bindless_checkpoint {
+            self.bindless_checkpoint = self.checkpoint_pipeline(p, mesh);
             self.checkpoint_pixel_masked = self.bindless_checkpoint.then_some(probe.is_none() && masked.is_some());
         }
         // The tracking of what the host list already has (`host_roots` and the
@@ -3595,6 +3615,8 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        self.pass_inputs.clear();
         self.bindless_guards.clear();
         self.byte_or_slots.clear();
         self.widened_uavs.clear();
@@ -3748,7 +3770,12 @@ impl State {
         list.metered_command();
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
-        for stage in &p.stages {
+        let closed = if !compute && self.bindless_checkpoint && self.bindless_proof.is_none()
+            && closed::enabled() && list.checks_bindless_attachment_reads()
+        {
+            closed::select(self, p)
+        } else { None };
+        for (stage_index, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             STORES.set(t.stores);
             CARD_TABLE.set(crate::host::card_copy::shader(&stage.shader.hash));
@@ -3761,24 +3788,38 @@ impl State {
             let resource_heap = xorcist_shader::emit::bindless::uses_resource_heap(&t.host) != Some(false);
             let check_bindless = resource_heap && list.checks_bindless_attachment_reads();
             let picks_heap = t.host.root_srvs.contains(&xorcist_shader::emit::SLOT_STRIDES);
-            let proof = (resource_heap && (check_bindless || picks_heap && crate::toggled!("XORCIST_BINDLESS_SELECTIVE")))
-                .then(|| p.bindless_reads(stage)).flatten();
+            let plan = (resource_heap && (check_bindless || picks_heap && crate::toggled!("XORCIST_BINDLESS_SELECTIVE")))
+                .then(|| p.bindless_plan(stage)).flatten();
+            let proof = plan.map(|plan| plan.reads());
             let mut exact_heap = Err("the stage does not pick views from the heap");
-            let mut sparse_reads = std::collections::BTreeSet::new();
+            let sealed = closed.as_ref().map(|closed| &closed[stage_index]);
+            let mut sparse_reads = sealed.into_iter().flat_map(|stage| stage.keys().copied())
+                .collect::<std::collections::BTreeSet<_>>();
             let reads = if check_bindless { proof } else { None };
+            #[cfg(feature = "diagnostics")]
+            if let Some(guard) = &self.bindless_guard && guard.captures_residency() {
+                guard.capture_residency_stage(if resource_heap { reads } else { Some(&[]) }, closed::has_untracked_effects(stage));
+            }
             let track_selectors = !compute && (self.bindless_checkpoint || self.bindless_proof.is_some());
             let gpu_selectors = track_selectors
                 && reads.is_some_and(|reads| reads.iter().any(|read| read.selector_rounds(true) > 0));
             self.track_selector_constants = track_selectors
                 && reads.is_some_and(|reads| reads.iter().any(|read| read.uses_constant_selector(true)));
             self.track_selector_raw_views = gpu_selectors;
-            let dependent = self.bindless_checkpoint && (gpu_selectors || reads.is_some_and(|reads| reads.iter().any(|read| read.sparse)));
-            let rebound = (!compute && !crate::list::thin::on() && list.tracks_attachment_bindings()
+            let dependent = sealed.is_none() && self.bindless_checkpoint
+                && (gpu_selectors || reads.is_some_and(|reads| reads.iter().any(|read| read.sparse)));
+            if dependent {
+                tracing::debug!(target: "xorcist_gpu::htile_binding", shaders = %p.name,
+                    stage = %stage.shader.hash, guest_root = ?self.guest_root_signatures[0].as_ref().and_then(crate::root::Reference::checksum),
+                    "planned ordered bindless selector checkpoint");
+            }
+            let rebound = (!compute && list.tracks_attachment_bindings()
                 && self.conditional_depth.is_none()).then(|| {
                 let reads = reads?;
-                let mut plan = self.bindless_table_plan(&t.tables, &t.host.user_data, reads);
+                let mut plan = if crate::list::thin::on() { None }
+                    else { self.bindless_table_plan(&t.tables, &t.host.user_data, reads) };
                 if gpu_selectors && t.host.stage == xorcist_shader::HwStage::Ps
-                    && let Some(Some(_)) = p.raster_bindless.as_ref().and_then(std::sync::OnceLock::get)
+                    && p.has_raster_bindless()
                     && let Some(producer) = p.stages.first()
                 {
                     plan.get_or_insert_with(|| t.tables.clone()).retain_linked_selectors(
@@ -3788,6 +3829,13 @@ impl State {
                 plan
             }).flatten();
             let tables = rebound.as_ref().unwrap_or(&t.tables);
+            #[cfg(feature = "diagnostics")]
+            let (made, pass_constants) = crate::capture::pass::table_constants(
+                !list.is_native_compute() && crate::capture::pass::for_shader(&stage.shader.hash)
+                    .any(|request| matches!(request.binding, crate::capture::pass::Binding::Table { .. })),
+                || self.tables(list, tables, compute, &mut probe_tables, &mut typed_uav_writes),
+            );
+            #[cfg(not(feature = "diagnostics"))]
             let made = self.tables(list, tables, compute, &mut probe_tables, &mut typed_uav_writes);
             self.track_selector_constants = false;
             self.track_selector_raw_views = false;
@@ -3813,6 +3861,10 @@ impl State {
                 TABLE_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            if !list.is_native_compute() {
+                self.note_pass_inputs(&stage.shader.hash, compute, &made, &pass_constants);
             }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
@@ -3891,12 +3943,12 @@ impl State {
                 }
                 if check_bindless
                     && let Err(reason) = self.prepare_bindless_stage(list, compute, (tables, &made), values,
-                        (reads, &mut sparse_reads, dependent), (&mut typed_uav_writes, &mut heap_uav_writes))
+                        (plan, &mut sparse_reads, dependent, sealed.is_some()), (&mut typed_uav_writes, &mut heap_uav_writes))
                 {
                     self.release_probe_slots(&probe_tables);
                     return self.refuse_bindless_stage(list, p, t.host.stage, reason);
                 }
-                if picks_heap {
+                if picks_heap && !self.recording_selector_prefix() {
                     exact_heap = if resource_heap {
                         self.exact_heap_reads(list, (tables, &made), proof, values, compute)
                     } else { Ok(()) };
@@ -3911,16 +3963,16 @@ impl State {
                 }
             } else if check_bindless
                 && let Err(reason) = self.prepare_bindless_stage(list, compute, (tables, &made), &[],
-                    (reads, &mut sparse_reads, dependent), (&mut typed_uav_writes, &mut heap_uav_writes))
+                    (plan, &mut sparse_reads, dependent, sealed.is_some()), (&mut typed_uav_writes, &mut heap_uav_writes))
             {
                 self.release_probe_slots(&probe_tables);
                 return self.refuse_bindless_stage(list, p, t.host.stage, reason);
-            } else if picks_heap {
+            } else if picks_heap && !self.recording_selector_prefix() {
                 exact_heap = if resource_heap {
                     self.exact_heap_reads(list, (tables, &made), proof, &[], compute)
                 } else { Ok(()) };
             }
-            if picks_heap && resource_heap {
+            if picks_heap && resource_heap && !self.recording_selector_prefix() {
                 match exact_heap {
                     Ok(()) => BINDLESS_ACCEPTED.fetch_add(1, Ordering::Relaxed),
                     Err(reason) => {
@@ -3934,7 +3986,11 @@ impl State {
                     if srv && slot == xorcist_shader::emit::SLOT_SPARSE_TEXTURES {
                         let checked = self.bindless_guard.is_some()
                             && t.host.root_uavs.contains(&xorcist_shader::emit::SLOT_SPARSE_CHECK);
-                        let Some(gpu) = self.sparse_texture_table(list, &sparse_reads, &mut ordered_sparse_reads, checked) else {
+                        #[cfg(feature = "diagnostics")]
+                        let observe = checked && crate::bindless_snapshot::observes_sparse_pipeline(&p.name);
+                        #[cfg(not(feature = "diagnostics"))]
+                        let observe = false;
+                        let Some(gpu) = self.sparse_texture_table(list, &sparse_reads, &mut ordered_sparse_reads, (checked, observe), sealed) else {
                             return self.refuse_bindless_stage(list, p, t.host.stage, "sparse texture snapshot does not cover the shader's proven indices");
                         };
                         // SAFETY: the retained table is shader-readable before this draw.
@@ -3957,6 +4013,10 @@ impl State {
                         continue;
                     }
                     if srv && slot == xorcist_shader::emit::SLOT_STRIDES {
+                        // This prefix copies stamped RAW/CBV sources by
+                        // resource and offset. Only the continuation runs
+                        // the shader and needs the view heap prepared.
+                        if self.recording_selector_prefix() { continue }
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes. Its
                         // proven slots are ready already; otherwise every
@@ -4163,14 +4223,15 @@ impl State {
         }
         self.selector_constants.clear();
         let aligned_selectors = std::mem::take(&mut self.selector_raw_views);
-        if let Some(first) = first && self.bindless_proof.is_none() && !self.bindless_guards.is_empty() {
+        if let Some(first) = first && self.recording_selector_prefix() {
             let mut sources = self.take_selector_sources();
             for source in &mut sources {
                 source.release_probe_slot(|heap, slot| probe_tables.iter().any(|&(owner, _, first, count)|
                     heap == owner && (first..first + count).contains(&slot)));
             }
             self.release_probe_slots(&probe_tables);
-            crate::bindless_snapshot::Snapshot::record(list, sources, list.mesh_descriptor_stamps(first))
+            crate::bindless_snapshot::Snapshot::record_prefix(list, sources, list.mesh_descriptor_stamps(first),
+                &self.selector_stages, self.selector_heap())
                 .unwrap_or_else(|| crate::host::fail(format_args!("could not record mesh selector snapshot")));
             return false;
         }
@@ -4206,7 +4267,7 @@ impl State {
         if self.bindless_proof.is_some() {
             for source in &self.bindless_guards {
                 if typed_uav_writes.iter().any(|write| match write {
-                    PlacedDrawUavWrite::Buffer { shadow, address, bytes } =>
+                    PlacedDrawUavWrite::Buffer { shadow, address, bytes, .. } =>
                         !source.disjoint_uav(list, &shadow.buffer, *address, *bytes),
                     PlacedDrawUavWrite::Texture { texture, address, bytes, .. } =>
                         !source.disjoint_uav(list, &texture.texture, *address, *bytes),
@@ -4233,7 +4294,7 @@ impl State {
         }
         for uav in typed_uav_writes {
             match uav {
-                PlacedDrawUavWrite::Buffer { shadow, address, bytes } => shadow.shader_writes(list, address, bytes, self.pipeline),
+                PlacedDrawUavWrite::Buffer { shadow, address, bytes, .. } => shadow.shader_writes(list, address, bytes, self.pipeline),
                 PlacedDrawUavWrite::Texture { texture, resource, record, .. } => {
                     list.defer_native_descriptor(record);
                     if self.widened_uavs.iter().any(|(guest, _)| *guest == resource) { continue }
@@ -4308,6 +4369,7 @@ impl State {
                 return Err("byte-valued OR not proven for the retained view");
             }
             let copy = if let Some((_, copy)) = copies.iter().find(|(guest, _)| guest == resource) { copy } else {
+                let mut span = crate::timeline::span("byte-atomic.check-overlap");
                 if !list.isolated_legacy_texture(*address, *bytes) {
                     tracing::warn!(target: "xorcist_gpu::htile_binding", address = format_args!("{address:#x}"), bytes,
                         guest = ?crate::resource::texture_memory(*resource as This).map(|(_, desc)| desc),
@@ -4348,7 +4410,9 @@ impl State {
                         }
                     }
                 }
-                let wide = crate::resource::widened_byte_texture(texture).ok_or("widened texture shape or allocation")?;
+                span.next("byte-atomic.acquire-scratch");
+                let wide = crate::resource::widened_byte_texture(list, texture).ok_or("widened texture shape or allocation")?;
+                span.next("byte-atomic.bind-descriptors");
                 let first = host.dynamic_table(4).or_else(|| unparked_room(owner, host, 4)).ok_or("widening descriptors")?;
                 self.dynamic.push((owner, host.id(), first, 4));
                 let copy = crate::byte_texture::Copy::new(host, first, texture.clone(), wide).ok_or("widening format support or pipelines")?;
@@ -4379,7 +4443,7 @@ impl State {
     }
 
     fn sparse_texture_table(&mut self, list: &HostList, reads: &std::collections::BTreeSet<(u32, u8)>,
-        ordered_reads: &mut Vec<(u64, u64)>, checked: bool,
+        ordered_reads: &mut Vec<(u64, u64)>, (checked, observe): (bool, bool), sealed: Option<&closed::Stage>,
     ) -> Option<u64> {
         use xorcist_shader::emit::{SPARSE_TEXTURE_ARRAY_KIND, SPARSE_TEXTURE_BITS, SPARSE_TEXTURE_CUBE_KIND,
             SPARSE_TEXTURE_CUBE_KEY, SPARSE_TEXTURE_KIND, SPARSE_TEXTURE_UINT, SPARSE_TEXTURE_UINT_KEY};
@@ -4405,7 +4469,7 @@ impl State {
             let handle = heap.handle(index);
             tracing::warn!(target: "xorcist_gpu::htile_binding", index, reason, "could not bind a proven sparse texture index");
             tracing::debug!(target: "xorcist_gpu::htile_binding", index, reason,
-                record = ?handle.and_then(crate::descriptor::record_at),
+                record = ?handle.and_then(crate::descriptor::raw_record_at),
                 journal_key = slots.get(&index).map(|entry| entry.key),
                 view = ?handle.and_then(crate::descriptor::view), "sparse texture entry refused");
         };
@@ -4428,6 +4492,10 @@ impl State {
             }
             let (handle, view, held) = heap.sparse_texture_candidate(index, key)
                 .ok_or("guest record generation or texture ownership")?;
+            if let Some(sealed) = sealed && sealed.get(&(index, kind)).is_none_or(|entry| entry.0 != words)
+            {
+                return Err("sealed texture generation changed before recording");
+            }
             let uint = u32::from(kind) & SPARSE_TEXTURE_UINT != 0;
             let native_view = crate::descriptor::host::sparse_texture_view(&view, kind).ok_or("array slice or dimension")?;
             let (native_format, native_dimension) = crate::descriptor::sparse_texture_desc(&native_view).ok_or("native view type")?;
@@ -4435,10 +4503,25 @@ impl State {
                 Some(entry) => (entry.format, entry.dimension),
                 None => crate::descriptor::sparse_texture_desc(&view).unwrap_or((native_format, native_dimension)),
             };
-            if held.is_some() && !(if uint { crate::descriptor::host::uint_texture_format(format) }
-                else { crate::descriptor::host::float_sample_format(format) })
-            {
-                return Err("numeric format");
+            let incompatible = held.as_ref().and_then(|held| {
+                let numeric_match = if uint { crate::descriptor::host::uint_texture_format(format) }
+                    else { crate::descriptor::host::float_sample_format(format) };
+                if !numeric_match { Some("numeric format") }
+                else if self.targets.contains(&(held.get() as usize)) { Some("render target overlap") }
+                else if held.get() as usize == self.depth { Some("depth attachment overlap") }
+                else { None }
+            });
+            if let Some(reason) = incompatible {
+                if !checked { return Err(reason); }
+                // Seal incompatible candidates so that the pixel guard
+                // can detect any actual use without binding those views.
+                let record = crate::descriptor::TableRecord::retain(heap, handle, &view)
+                    .filter(|record| record.static_stamp() == Some((handle, words)))
+                    .ok_or("incompatible sparse descriptor changed before recording")?;
+                list.defer_native_descriptor(record);
+                tracing::debug!(target: "xorcist_gpu::htile_binding", index, kind, format, reason,
+                    "left a sparse candidate for the ordered shader check");
+                return Ok(None);
             }
             let tag = if u32::from(kind) == SPARSE_TEXTURE_CUBE_KIND { SPARSE_TEXTURE_CUBE_KEY }
                 else if uint { SPARSE_TEXTURE_UINT_KEY } else { u32::from(u32::from(kind) == SPARSE_TEXTURE_ARRAY_KIND) };
@@ -4452,22 +4535,12 @@ impl State {
                 D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
             } else if held.is_some() && !uint { D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE }
                 else { D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD };
-            if !sampled_formats.entry(native_format).or_insert_with(|| {
-                let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(crate::resource::pc_format(native_format) as i32),
-                    ..Default::default()
-                };
-                // SAFETY: the typed D3D12 format query receives the corresponding structure.
-                unsafe { native.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
-                    std::mem::size_of_val(&support) as u32) }.ok().map_or_else(D3D12_FORMAT_SUPPORT1::default, |_| support.Support1)
-            }).contains(required_support) { return Err("adapter format support") }
+            if !sampled_formats.entry(native_format).or_insert_with(|| closed::format_support(native, native_format))
+                .contains(required_support) { return Err("adapter format support") }
             let copy = if let Some(held) = &held {
                 let resource = held.get();
-                if resource as usize == self.depth || self.targets.contains(&(resource as usize)) {
-                    return Err("attachment overlap");
-                }
-                if crate::resource::at_title_address(resource) {
+                let at_title_address = crate::resource::at_title_address(resource);
+                if at_title_address {
                     let words = match &view {
                         View::Shader(_, Some(words)) => words,
                         View::Placed(false, _, words) => words[..10].try_into().map_err(|_| "placed texture SRV")?,
@@ -4478,22 +4551,44 @@ impl State {
                 }
                 let copy = crate::resource::sparse_texture_copy(resource)
                     .map_err(|_| "native texture backing under memory pressure")?.ok_or("native texture backing")?;
+                if let Some(sealed) = sealed
+                    && !closed::current(sealed, (index, kind), resource, &copy)
+                {
+                    return Err("sealed texture backing changed before recording");
+                }
                 let writable = copy.flags() & 7 != 0;
-                let uav_extent = (uint && copy.flags() & 7 == 4)
-                    .then(|| crate::resource::sparse_placed_uint_uav_extent(resource)).flatten();
-                // A flat view of a single-slice depth backing can be read
-                // through the projected one-slice array view of slice zero.
-                // Validate the original view so the projection cannot hide
-                // an out-of-range slice or a multi-slice backing.
+                // Validate the original view: lowering its dimension must
+                // preserve the mip range, plane and selected array slices.
                 let depth_extent = match &view {
-                    View::Shader(_, Some(words)) if (u32::from(kind) == SPARSE_TEXTURE_ARRAY_KIND
-                        || u32::from(kind) == SPARSE_TEXTURE_KIND && dimension == native_dimension)
+                    View::Shader(_, Some(words)) if matches!(u32::from(kind), SPARSE_TEXTURE_ARRAY_KIND | SPARSE_TEXTURE_KIND)
                         && copy.flags() & 7 == 2 && native_depth_srv(resource).is_some_and(|depth| depth.serial == copy.serial) =>
-                        crate::resource::sparse_placed_depth_extent(resource, words),
+                        crate::resource::sparse_placed_depth_extent(resource, words, u32::from(kind) == SPARSE_TEXTURE_KIND),
                     _ => None,
                 };
-                let ordered_extent = uav_extent.or(depth_extent);
+                let colour_kind = u32::from(kind) & !SPARSE_TEXTURE_UINT;
+                let colour_view = match (&view, copy.flags() & 7, colour_kind) {
+                    (View::Shader(_, Some(words)), 1 | 5, SPARSE_TEXTURE_KIND) if !uint => Some(words),
+                    (View::Shader(_, Some(words)), 4, SPARSE_TEXTURE_KIND | SPARSE_TEXTURE_ARRAY_KIND) =>
+                        Some(words),
+                    (View::Placed(false, _, words), 4, SPARSE_TEXTURE_KIND | SPARSE_TEXTURE_ARRAY_KIND) =>
+                        words[..10].try_into().ok(),
+                    _ => None,
+                };
+                let colour_extent = colour_view.and_then(|words|
+                    crate::resource::sparse_colour_target_srv_extent(resource, words, &copy));
+                // A writable address-backed view already proved its whole
+                // allocation above. A committed display target needs its own proof.
+                if let Some((address, bytes)) = colour_extent
+                    && !at_title_address
+                    && !list.track_sparse_texture(address, bytes)
+                {
+                    return Err("colour target placement proof");
+                }
+                let ordered_extent = depth_extent.or(colour_extent);
                 if writable && ordered_extent.is_none() || copy.mapped || copy.aliased_rt.is_some() {
+                    #[cfg(feature = "diagnostics")]
+                    tracing::debug!(target: "xorcist_gpu::htile_binding", index,
+                        guest_backing = ?crate::resource::texture_guest_backing(resource), "sparse texture guest allocation");
                     tracing::debug!(target: "xorcist_gpu::htile_binding", index, kind, serial = copy.serial,
                         flags = format_args!("{:#x}", copy.flags()), mapped = copy.mapped, aliased = copy.aliased_rt.is_some(),
                         address = format_args!("{:#x}", crate::resource::gpu_address(resource)),
@@ -4501,72 +4596,177 @@ impl State {
                         desc = ?crate::resource::texture_memory(resource).map(|(_, desc)| desc), "sparse texture backing ownership");
                     return Err("native texture ownership");
                 }
-                if let Some(extent) = ordered_extent {
+                if let Some(extent @ (address, bytes)) = ordered_extent {
                     if !ordered_reads.contains(&extent) { ordered_reads.push(extent); }
                     list.retain_ordered_texture(copy.clone());
-                    tracing::debug!(target: "xorcist_gpu::htile_binding", index, serial = copy.serial,
+                    tracing::debug!(target: "xorcist_gpu::htile_binding", index, serial = copy.serial, native_format,
+                        address = format_args!("{address:#x}"), bytes,
                         depth = depth_extent.is_some(), host_list = ?list.list, "retained GPU-produced sparse texture");
                 }
                 Some(copy)
+            } else if sealed.is_some() {
+                return Err("sealed texture lost its backing before recording");
             } else { None };
-            Ok(((index, kind), lookup, handle, words, view, native_view, held, copy))
+            Ok(Some(((index, kind), lookup, handle, words, view, native_view, held, copy)))
         };
         let incompatible = |view: &View, kind: u8| {
             let dimension = u32::from(kind) & !SPARSE_TEXTURE_UINT;
-            matches!(view, View::Placed(false, desc, words) if desc[0] != 1 && words[10..12] == [0, 0])
+            let view_dimension = match view {
+                View::Shader(_, Some(words)) => D3D12_SRV_DIMENSION(words[1] as i32),
+                View::Placed(false, _, words) => D3D12_SRV_DIMENSION(words[1] as i32),
+                _ => D3D12_SRV_DIMENSION_UNKNOWN,
+            };
+            // 2D and 2D-array projections still go through sparse_texture_view.
+            // A failure to represent their slice in D3D12 does not make the
+            // guest descriptor an incompatible candidate.
+            let unrelated_to_2d = matches!(dimension, SPARSE_TEXTURE_KIND | SPARSE_TEXTURE_ARRAY_KIND)
+                && matches!(view_dimension, D3D12_SRV_DIMENSION_BUFFER | D3D12_SRV_DIMENSION_TEXTURE1D
+                    | D3D12_SRV_DIMENSION_TEXTURE1DARRAY | D3D12_SRV_DIMENSION_TEXTURE2DMS
+                    | D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY | D3D12_SRV_DIMENSION_TEXTURE3D
+                    | D3D12_SRV_DIMENSION_TEXTURECUBE | D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
+                && !crate::descriptor::sparse_canonical_null_srv(view)
+                && !(u32::from(kind) & SPARSE_TEXTURE_UINT != 0 && matches!(view, View::Shader(0, Some(_))));
+            matches!(view, View::Constant(..) | View::Unordered(..) | View::Placed(true, ..))
+                || matches!(view, View::Placed(false, desc, words)
+                    if desc[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 || words[10..12] == [0, 0])
+                || unrelated_to_2d
                 || dimension == SPARSE_TEXTURE_KIND && matches!(view, View::Shader(resource, Some(words))
-                    if *resource != 0 && words[1] == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 && words[7] > 1
+                    if *resource != 0 && words[1] == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32
+                        && (words[6] != 0 || words[7] > 1)
                         && crate::resource::depth_and_unordered(*resource as This))
                 || dimension == SPARSE_TEXTURE_CUBE_KIND
                     && !crate::descriptor::host::bindless_texture_dimension(view, kind) && !crate::descriptor::sparse_canonical_null_srv(view)
         };
         let mut candidates = Vec::with_capacity(reads.len());
         for entry @ &(index, kind) in reads {
-            if checked && let Some(handle) = heap.handle(index)
-                && let Some(view) = crate::descriptor::view(handle) && incompatible(&view, kind)
-            {
-                // A conservative domain may include a candidate that no
-                // pixel samples. Keep its generation and let the ordered
-                // shader check report any actual access to this missing row.
-                list.defer_native_descriptor(crate::descriptor::TableRecord::retain(heap, handle, &view)?);
-                tracing::debug!(target: "xorcist_gpu::htile_binding", index, kind, ?view,
-                    "left an incompatible sparse candidate for the ordered shader check");
-                continue;
+            if checked && let Some(handle) = heap.handle(index) {
+                let view = crate::descriptor::view(handle);
+                let omitted = match &view {
+                    Some(view) if incompatible(view, kind) =>
+                        Some(crate::descriptor::TableRecord::retain(heap, handle, view)?),
+                    None => crate::descriptor::TableRecord::retain_untagged(heap, handle),
+                    _ => None,
+                };
+                if let Some(record) = omitted {
+                    // Retain the exact guest record until the GPU check
+                    // reports whether the shader actually selected this row.
+                    list.defer_native_descriptor(record);
+                    tracing::debug!(target: "xorcist_gpu::htile_binding", index, kind, ?view,
+                        "left an incompatible or untagged sparse candidate for the ordered shader check");
+                    continue;
+                }
             }
-            candidates.push(prepare(entry).inspect_err(|reason| report(index, *reason)).ok()?);
+            if let Some(candidate) = prepare(entry).inspect_err(|reason| report(index, *reason)).ok()? {
+                candidates.push(candidate);
+            }
         }
         candidates.sort_unstable_by_key(|entry| entry.1);
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.sparse-prepare", &mut mark);
         let count = u32::try_from(candidates.len()).ok()?;
         if count >= 1 << SPARSE_TEXTURE_BITS { return None }
+        let observe = observe && count != 0;
+        let resident = self.bindless_guard.is_some() && !observe
+            && crate::host::sparse_resident::enabled() && crate::host::sparse_resident::fits(candidates.len());
+        #[cfg(feature = "diagnostics")]
+        let mut observed = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mut residency = self.bindless_guard.as_ref().filter(|guard| guard.captures_residency())
+            .map(|guard| (guard, crate::bindless_snapshot::residency::Table {
+                heap: host.id(), requested: reads.len(), rows: Vec::with_capacity(candidates.len()),
+                source: "new", publish_ns: 0, observed: observe, native_hits: 0,
+            }));
         let mut signature = Vec::with_capacity(candidates.len() + 1);
         let mut records = Vec::with_capacity(candidates.len());
-        signature.push([count, null_first, u32::from(checked)]);
+        signature.push([count, null_first, u32::from(checked) | (u32::from(observe) << 1)]);
         for ((index, kind), lookup, handle, words, view, native_view, held, copy) in candidates {
             if copy.is_some() { readable_view(list, ResourceType::Srv, &view, None, true); }
             let lease = host.sparse_texture_slot(heap, (index, kind), words, &native_view, copy.as_deref())
                 .or_else(|| { report(index, "native descriptor lease"); None })?;
             let slot = lease.first();
+            let candidate = self.bindless_guard.as_ref().and_then(|guard| {
+                let view = crate::host::sparse_resident::View::candidate(host.id(), &lease, copy.as_deref())?;
+                Some((guard, view))
+            });
+            #[cfg(feature = "diagnostics")]
+            if let Some((_, table)) = &mut residency {
+                table.native_hits += usize::from(lease.published());
+            }
             let resource = copy.as_ref().map(|copy| &copy.texture);
             let record = crate::descriptor::TableRecord::retain_sparse(heap, handle, &view, words, lease, resource)
                 .or_else(|| { report(index, "native descriptor changed before publication"); None })?;
+            if let Some((guard, view)) = candidate { guard.defer_resident_view(view); }
+            #[cfg(feature = "diagnostics")]
+            if observe {
+                observed.push(crate::bindless_snapshot::SparseUse { index, kind, native_slot: slot, stamp: words,
+                    native_format: crate::descriptor::sparse_texture_desc(&native_view)?.0,
+                    texture: copy.as_ref().map(|copy| copy.serial),
+                });
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((_, table)) = &mut residency {
+                let ownership = match (&held, &copy) {
+                    (Some(held), Some(copy)) if closed::owned(held.get(), copy) => 1,
+                    (Some(held), Some(copy)) if crate::resource::at_title_address(held.get()) && copy.flags() & 7 == 0 => 2,
+                    (_, Some(copy)) if copy.flags() & 7 != 0 => 3,
+                    (_, Some(_)) => 4,
+                    (_, None) => 0,
+                };
+                // Guest index, shader view kind, native slot and format,
+                // exact descriptor record, backing serial, ownership class
+                // and native resource flags.
+                table.rows.push([
+                    u64::from(index), u64::from(kind), u64::from(slot),
+                    u64::from(crate::descriptor::sparse_texture_desc(&native_view)?.0),
+                    u64::from(words[0]), u64::from(words[1]), u64::from(words[2]),
+                    copy.as_ref().map_or(0, |copy| copy.serial),
+                    ownership, copy.as_ref().map_or(0, |copy| u64::from(copy.flags())),
+                ]);
+            }
             signature.push([lookup, slot, u32::from(kind)]);
             records.push(record);
             drop(held);
         }
+        #[cfg(feature = "diagnostics")]
+        let started = residency.as_ref().map(|_| std::time::Instant::now());
+        #[cfg(feature = "diagnostics")]
+        let mut report_residency = |source| {
+            if let (Some((guard, mut table)), Some(started)) = (residency.take(), started) {
+                table.source = source;
+                table.publish_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                guard.capture_residency_table(table);
+            }
+        };
         // All the rows still refer to the same leased slots. Texture
         // refreshes above still run at each use, but the table bytes already
         // recorded in this list can serve another draw.
-        if let Some(gpu) = list.matching_sparse_table(heap_at, &signature) {
+        if !observe && let Some(gpu) = list.matching_sparse_table(heap_at, &signature) {
+            #[cfg(feature = "diagnostics")]
+            report_residency("local");
+            return Some(gpu);
+        }
+        if resident && let Some(gpu) = crate::host::sparse_resident::lookup(list, host.id(), &signature) {
+            for record in records { list.defer_native_descriptor(record); }
+            list.note_sparse_table(heap_at, signature, gpu);
+            #[cfg(feature = "diagnostics")]
+            report_residency("resident");
             return Some(gpu);
         }
         static NEXT_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed).max(1);
+        #[cfg(feature = "diagnostics")]
+        if observe {
+            self.bindless_guard.as_ref()?.retain_sparse_provenance(list, generation, observed)?;
+        }
         let mut rows: Vec<_> = signature.iter().map(|&[a, b, c]| [a, b, c, generation]).collect();
         rows.push(sentinel);
         let bytes = (rows.len() * std::mem::size_of::<[u32; 4]>()) as u64;
-        let gpu = if native.unified_memory() {
+        let gpu = if resident {
+            let (table, gpu) = crate::host::sparse_resident::record(
+                native, list, host.id(), signature.clone(), &rows)?;
+            self.bindless_guard.as_ref()?.defer_resident_table(table);
+            gpu
+        } else if native.unified_memory() {
             // Both allocations would consume the same UMA budget. Like the
             // empty table above, these immutable bytes can be read directly
             // from recording scratch, which survives submission and replay.
@@ -4592,6 +4792,8 @@ impl State {
             list.defer_native_descriptor(record);
         }
         list.note_sparse_table(heap_at, signature, gpu);
+        #[cfg(feature = "diagnostics")]
+        report_residency("new");
         tracing::debug!(target: "xorcist_gpu::htile_binding", host_list = ?list.list,
             count, generation, "recorded sparse texture descriptor snapshot");
         tracing::trace!(target: "xorcist_gpu::sparse_texture", generation, keys = ?rows[1..rows.len() - 1].iter()
@@ -4641,10 +4843,12 @@ impl State {
 
     fn prepare_bindless_stage(
         &mut self, list: &HostList, compute: bool, tables: (&TablePlan, &[(u8, u32)]), user: &[u32],
-        (reads, sparse_reads, dependent): (Option<&[HeapRead]>, &mut std::collections::BTreeSet<(u32, u8)>, bool),
+        (plan, sparse_reads, dependent, sealed): (Option<&std::sync::Arc<xorcist_shader::emit::bindless::HeapPlan>>,
+            &mut std::collections::BTreeSet<(u32, u8)>, bool, bool),
         writes: (&mut Vec<PlacedDrawUavWrite>, &mut Vec<HeapBufferUav>),
     ) -> Result<(), &'static str> {
-        let reads = reads.ok_or("bindless access is not proven in emitted shader")?;
+        let plan = plan.ok_or("bindless access is not proven in emitted shader")?;
+        let reads = plan.reads();
         if dependent {
             let (tables, made) = tables;
             let mut rebased = Vec::new();
@@ -4659,16 +4863,17 @@ impl State {
             let raw_views = rebased.iter().filter_map(|&(slot, _)| Some((slot, self.selector_raw_views.get(&slot)?.clone()))).collect();
             let gpu_conditions = !compute && (self.bindless_checkpoint || self.bindless_proof.is_some());
             self.selector_stages.push(crate::bindless_snapshot::SelectorStage {
-                user: user.to_vec(), reads: reads.to_vec(), rebased, constants, raw_views, gpu_conditions,
+                user: user.to_vec(), plan: plan.clone(), rebased, constants, raw_views, gpu_conditions,
             });
         }
-        self.prepare_mapped_bindless_reads(list, compute, tables, (user, reads, sparse_reads), writes)
+        self.prepare_mapped_bindless_reads(list, compute, tables, (user, reads, sparse_reads, sealed), writes)
             .ok_or("bindless reads have no exact descriptor admission")
     }
 
     fn refuse_bindless_stage(&self, list: &HostList, pipeline: &HostPipeline, stage: xorcist_shader::native::HwStage, reason: &str) -> bool {
         tracing::warn!(target: "xorcist_gpu::htile_binding", shaders = %pipeline.name, ?stage,
             depth = format_args!("{:#x}", if self.depth == 0 { 0 } else { crate::resource::gpu_address(self.depth as This) }),
+            guest_root = ?self.guest_root_signatures[0].as_ref().and_then(crate::root::Reference::checksum),
             reason, "mapped attachment bindless proof refused at recording");
         if self.bindless_cut && crate::queue::cuts() {
             // Earlier parts of this list may still owe copies and draws.
@@ -4704,7 +4909,7 @@ impl State {
 
     fn prepare_mapped_bindless_reads(
         &mut self, list: &HostList, compute: bool, (tables, made): (&TablePlan, &[(u8, u32)]),
-        (user, reads, sparse_reads): (&[u32], &[HeapRead], &mut std::collections::BTreeSet<(u32, u8)>),
+        (user, reads, sparse_reads, sealed): (&[u32], &[HeapRead], &mut std::collections::BTreeSet<(u32, u8)>, bool),
         (table_writes, buffer_writes): (&mut Vec<PlacedDrawUavWrite>, &mut Vec<HeapBufferUav>),
     ) -> Option<()> {
         use xorcist_shader::emit::bindless::{HeapRead, HeapReadKind, IndexDependency, TypedComponent};
@@ -4746,7 +4951,14 @@ impl State {
         if self.bindless_proof.is_none() {
             let mut pending = Vec::new();
             let mut seen = std::collections::HashSet::new();
+            let mut retained = Vec::new();
             for read in reads {
+                if sealed && read.sparse {
+                    for input in read.closed_sources(user)? {
+                        if seen.insert(input) { retained.push(resolve(input)?); }
+                    }
+                    continue;
+                }
                 let Some(selectors) = read.pending_selectors(user, gpu_conditions, |_| None) else {
                     tracing::warn!(target: "xorcist_gpu::htile_binding", ?read, ?user, gpu_conditions,
                         "bindless read condition could not be resolved before readback");
@@ -4756,6 +4968,7 @@ impl State {
                     if seen.insert(selector) { pending.push(selector) }
                 }
             }
+            if !retained.is_empty() { list.retain_selector_sources(retained); }
             if !pending.is_empty() {
                 let batch = crate::bindless_snapshot::BATCH_WORDS.saturating_sub(self.bindless_guards.len()).max(1);
                 let sources = pending.into_iter().take(batch).map(|selector| {
@@ -4779,7 +4992,9 @@ impl State {
             tracing::trace!(target: "xorcist_gpu::htile_binding", kind = ?read.kind, heap_index, slot,
                 handle = format_args!("{handle:#x}"), ?view, "mapped attachment bindless read");
             if read.kind.is_texture_uav() {
-                if compute || crate::list::thin::on() { return None }
+                if compute || crate::list::thin::on() && !(self.bindless_checkpoint || self.bindless_proof.is_some()) {
+                    return None;
+                }
                 if !crate::descriptor::host::matches_bindless_table_entry(&view, read.kind) { return None; }
                 let PlacedDrawUav::Texture { texture, resource, address, bytes, mut words } = PlacedDrawUav::for_view(&view)? else {
                     return None;
@@ -4847,11 +5062,20 @@ impl State {
                 if crate::descriptor::host::matches_bindless_table_entry(&view, read.kind) {
                     return Some(());
                 }
-                // A raw twin already has its own native index and leaves
-                // the typed descriptor untouched.
-                return (host.has_raw_twins() && crate::descriptor::host::bounded_typed_buffer_uav(&view)
-                    .is_some_and(|(_, _, desc)| desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT))
-                    .then_some(());
+                // A raw twin already has its own native index. Without one,
+                // only the Draw's private slot can change representation.
+                if host.has_raw_twins() {
+                    return crate::descriptor::host::bounded_typed_buffer_uav(&view)
+                        .is_some_and(|(_, _, desc)| desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT)
+                        .then_some(());
+                }
+                if reads.iter().any(|other| other.kind.is_uav() && other.kind != HeapReadKind::RawUav
+                    && other.index.evaluate(user).is_none_or(|index| host.read_slot(index, false) == Some(slot)))
+                {
+                    return None;
+                }
+                list.defer_native_descriptor(retain_r32_uav_as_raw(heap, host, slot, handle, &view, table_writes)?);
+                return Some(());
             }
             if read.kind == HeapReadKind::FormattedUavStore {
                 let (address, bytes, _) = crate::descriptor::host::bounded_typed_buffer_uav(&view)?;
@@ -4887,7 +5111,14 @@ impl State {
                 && crate::descriptor::host::empty_typed_buffer_srv(&view);
             let null_typed = read.kind == HeapReadKind::Typed(TypedComponent::FromView)
                 && crate::descriptor::canonical_null_1d(&view);
-            if empty_buffer || null_typed || (read.kind == HeapReadKind::Constant && view == View::Constant(0, 0)) {
+            // An explicit null texture owns a descriptor generation but no
+            // resource, so read_slot_present cannot establish its admission.
+            let null_texture = matches!(read.kind, HeapReadKind::Texture { dimension }
+                if matches!(view, View::Shader(0, Some(_)))
+                    && crate::descriptor::host::bindless_texture_dimension(&view, dimension));
+            if empty_buffer || null_typed || null_texture
+                || (read.kind == HeapReadKind::Constant && view == View::Constant(0, 0))
+            {
                 list.defer_native_descriptor(crate::descriptor::TableRecord::retain(heap, handle, &view)?);
                 let ready = if mirrored { host.mirror(slot, handle, true).as_ref() == Some(&view) }
                     else { host.make_at(slot, &view) };
@@ -4965,6 +5196,7 @@ impl State {
             Some(value)
         };
         for read in reads {
+            if sealed && read.sparse { continue }
             let Some(used) = read.is_used_with(user, gpu_conditions, &mut fetch) else {
                 tracing::warn!(target: "xorcist_gpu::htile_binding", ?read, gpu_conditions, "bindless read condition could not be evaluated");
                 return None;
@@ -7358,11 +7590,11 @@ impl State {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         #[cfg(feature = "diagnostics")]
-        let samples = self.sample_dispatch_textures(list, p);
+        let samples = self.sample_pass_textures(list, p);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
-        list.finish_dispatch_samples(&samples);
+        list.finish_pass_samples(&samples);
         if list.is_native_compute() {
             list.finish_mapped_texture_uses();
         }
@@ -7384,20 +7616,118 @@ impl State {
     }
 
     #[cfg(feature = "diagnostics")]
-    fn sample_dispatch_textures(&self, list: &HostList, pipeline: &HostPipeline) -> Vec<usize> {
-        let Some(stage) = pipeline.stages.first() else { return Vec::new() };
-        crate::capture::pass::for_shader(&stage.shader.hash).filter_map(|request| {
-            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(request.root)) else {
-                request.unavailable("root is not a descriptor table");
-                return None;
-            };
-            let handle = table.checked_add(u64::from(request.dwords) * 4)?;
-            let Some(View::Shader(resource, _) | View::Unordered(resource, _, _)) = crate::descriptor::view(handle) else {
-                request.unavailable("slot is not a resource-backed SRV or UAV");
-                return None;
-            };
-            list.sample_dispatch_texture(request, resource as This)
-        }).collect()
+    fn note_pass_inputs(&mut self, shader: &str, compute: bool, made: &Few<(u8, u32), 16>,
+        constants: &crate::capture::pass::Constants,
+    ) {
+        use crate::capture::pass::{self, Binding, BoundInput};
+        for request in pass::for_shader(shader) {
+            let Binding::Table { root, dwords } = request.binding else { continue };
+            let input = (|| {
+                let Root::Table(table) = self.roots_ref(compute).get(usize::from(root))? else { return None };
+                let guest = table.checked_add(u64::from(dwords) * 4)?;
+                let heap = self.heap_of(*table)?;
+                let native = heap.host()?;
+                let base = made.iter().find(|&&(slot, _)| slot == root).map(|&(_, bytes)| bytes / 32)
+                    .or_else(|| heap.index(*table))?;
+                if dwords % 8 != 0 { return None }
+                let index = base.checked_add(dwords / 8)?;
+                let view = crate::descriptor::view(guest)?;
+                match &view {
+                    View::Constant(address, _) => {
+                        let (_, bound) = constants.iter().rev().find(|(key, _)| *key == (native.id(), index))?;
+                        Some(BoundInput::Constant(bound.clone().at_title_view(guest, *address)))
+                    }
+                    View::Shader(..) | View::Placed(..) | View::Unordered(..) => {
+                        let source = native.shown(index)?;
+                        let is_buffer = match &view {
+                            View::Placed(_, resource, _) => resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32,
+                            View::Shader(_, Some(desc)) => desc[1] == D3D12_SRV_DIMENSION_BUFFER.0 as u32,
+                            View::Unordered(_, _, Some(desc)) => desc[1] == D3D12_UAV_DIMENSION_BUFFER.0 as u32,
+                            _ => false,
+                        };
+                        if is_buffer {
+                            let (address, bytes) = bounded_buffer_range(&view)?;
+                            let buffer = pass::BufferRange::from_shadow(source, address, bytes)?.at_title_view(guest, address);
+                            Some(match view {
+                                View::Unordered(..) | View::Placed(true, ..) => BoundInput::WritableBuffer(buffer),
+                                _ => BoundInput::Buffer(buffer),
+                            })
+                        } else {
+                            Some(BoundInput::Texture(source, guest))
+                        }
+                    }
+                    _ => None,
+                }
+            })();
+            if let Some(input) = input {
+                self.pass_inputs.push((request, input));
+            } else {
+                request.unavailable("no snapshot of the native table slot in this binding");
+            }
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn sample_pass_textures(&mut self, list: &HostList, pipeline: &HostPipeline) -> Vec<usize> {
+        use crate::capture::pass::{self, Binding, BoundInput};
+        let mut samples: Vec<_> = self.pass_inputs.drain(..).filter_map(|(request, input)| match input {
+            BoundInput::Texture(texture, guest) => {
+                let sample = list.sample_pass_texture(request, guest as usize, &texture)?;
+                let view = crate::descriptor::view(guest);
+                let alias = (|| {
+                    let View::Placed(false, desc, words) = view.as_ref()? else { return None };
+                    let address = u64::from(words[10]) | u64::from(words[11]) << 32;
+                    let current = crate::resource::hold_texture_at_made(address, desc)?;
+                    crate::resource::alias_of(current.get()).map(|source| source.get() as usize)
+                })();
+                tracing::info!(binding = ?request.binding, handle = format_args!("{guest:#x}"),
+                    ?view, alias = ?alias.map(|source| format!("{source:#x}")), epoch = list.epoch(), "captured a native table texture");
+                Some(sample)
+            }
+            BoundInput::Constant(constant) => list.sample_pass_buffer(request, &constant, true, false),
+            BoundInput::Buffer(buffer) => list.sample_pass_buffer(request, &buffer, false, false),
+            BoundInput::WritableBuffer(buffer) => list.sample_pass_buffer(request, &buffer, false, true),
+        }).collect();
+        samples.extend(pipeline.stages.iter().flat_map(|stage| pass::for_shader(&stage.shader.hash))
+            .filter_map(|request| match request.binding {
+                Binding::Table { .. } | Binding::IndirectDispatch | Binding::IndirectSource => None,
+                Binding::DepthTarget => {
+                    let bound = self.host_targets.as_ref().filter(|_| !pipeline.compute)?;
+                    let Some((texture, view)) = bound.depth.as_ref() else {
+                        request.unavailable("no live depth attachment");
+                        return None;
+                    };
+                    if let Some(view) = view {
+                        // SAFETY: Texture2D is the indicated union member.
+                        if view.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2D
+                            || unsafe { view.Anonymous.Texture2D.MipSlice } != 0
+                        {
+                            request.unavailable("requires the mip-zero Texture2D attachment");
+                            return None;
+                        }
+                    }
+                    let sample = list.sample_pass_texture(request, self.depth, texture)?;
+                    if let Some((depth, depth_bounds)) = crate::pipeline::depth_stencil_state(self.pipeline as This) {
+                        tracing::info!(pipeline = %pipeline.name, ?depth, depth_bounds,
+                            stencil_ref = ?self.stencil, epoch = list.epoch(), "captured a native DSV pass");
+                    }
+                    Some(sample)
+                }
+                Binding::RenderTarget(slot) => {
+                    let bound = self.host_targets.as_ref().filter(|_| !pipeline.compute)?;
+                    let slot = usize::from(slot);
+                    let Some((Some(texture), _)) = bound.colour.get(slot) else {
+                        request.unavailable("no live colour attachment at that slot");
+                        return None;
+                    };
+                    // BoundTargets retains typed null RTV slots. State::targets
+                    // contains only live guest resources.
+                    let live = bound.colour[..slot].iter().filter(|(texture, _)| texture.is_some()).count();
+                    let &resource = self.targets.get(live)?;
+                    list.sample_pass_texture(request, resource, texture)
+                }
+            }));
+        samples
     }
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
@@ -8091,15 +8421,20 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
+                    let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = pipeline {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, _total, &self.user);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let samples = pipeline.map_or_else(Vec::new, |p| self.sample_pass_textures(list, p));
                     if let Some(guard) = &self.bindless_guard { guard.enable(list); }
                     // SAFETY: an open list with the pipeline bound and a grid within host limits.
                     unsafe { l6.DispatchMesh(x, y, z) };
                     if let Some(guard) = &self.bindless_guard { guard.disable(list); }
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    #[cfg(feature = "diagnostics")]
+                    list.finish_pass_samples(&samples);
+                    self.drew(list, pipeline);
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -8689,7 +9024,7 @@ impl State {
                                 }
                                 if STORES.get() || !write_skip() {
                                     // A selector prefix may end before the Draw.
-                                    typed_uav_writes.push(PlacedDrawUavWrite::Buffer { shadow, address, bytes });
+                                    typed_uav_writes.push(PlacedDrawUavWrite::Buffer { shadow, address, bytes, slot: index });
                                 }
                                 tracing::debug!(target: "xorcist_gpu::htile_binding", address = format_args!("{address:#x}"), bytes,
                                     "retained typed buffer UAV for physical depth Draw");
@@ -9301,6 +9636,9 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            #[cfg(feature = "diagnostics")]
+            let samples = pipeline.map_or_else(Vec::new, |p| self.sample_pass_textures(list, p));
             if let Some(guard) = &self.bindless_guard { guard.enable(list); }
             // SAFETY: an open list with everything set.
             unsafe {
@@ -9308,13 +9646,15 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if let Some(guard) = &self.bindless_guard { guard.disable(list); }
+            #[cfg(feature = "diagnostics")]
+            list.finish_pass_samples(&samples);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, pipeline);
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -9493,6 +9833,9 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
+            #[cfg(feature = "diagnostics")]
+            let samples = pipeline.map_or_else(Vec::new, |p| self.sample_pass_textures(list, p));
             if let Some(guard) = &self.bindless_guard { guard.enable(list); }
             // SAFETY: an open list with everything set.
             unsafe {
@@ -9500,7 +9843,9 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             if let Some(guard) = &self.bindless_guard { guard.disable(list); }
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            #[cfg(feature = "diagnostics")]
+            list.finish_pass_samples(&samples);
+            self.drew(list, pipeline);
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -9526,7 +9871,7 @@ impl State {
         if !self.widened_uavs.is_empty() {
             list.flush_indirect();
             for (resource, copy) in self.widened_uavs.drain(..) {
-                copy.record(list, false);
+                copy.write_back(list);
                 note_texture_uav_write(list, resource as This);
             }
             self.host_pipeline = 0;
@@ -9989,8 +10334,33 @@ impl State {
             why("mesh draws are switched off (XORCIST_MESH_TEST=skip)");
             return false;
         }
+        // A selector prefix only needs the binding proof. Preparing the
+        // indirect arguments before that cut records an unused clamp, then
+        // the resumed Draw records the clamp again from the actual source.
+        let needs_selector_proof = self.bindless_checkpoint && self.bindless_proof.is_none()
+            && p.stages.iter().any(|stage| p.bindless_reads(stage).is_some_and(|reads|
+                reads.iter().any(|read| read.sparse || read.selector_rounds(true) > 0)));
+        let prepared_graphics = if needs_selector_proof {
+            unsettle_indirect(list);
+            let prepared = if kind == MESH { self.prepare_for(list, false, true) }
+                else { self.prepare(list, kind == INDEXED) };
+            if !prepared {
+                if list.bindless_recording().is_none() { why("prepare failed"); }
+                return false;
+            }
+            let bound = if self.host_pipeline == p.pso.as_raw() as usize {
+                p
+            } else {
+                crate::pipeline::host_pipeline_masked(self.pipeline as This)
+                    .filter(|masked| masked.pso.as_raw() as usize == self.host_pipeline)
+                    .unwrap_or_else(|| crate::host::fail(format_args!("protected indirect Draw lost its prepared graphics pipeline")))
+            };
+            Some(bound.pso.clone())
+        } else {
+            None
+        };
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if prepared_graphics.is_none() && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, (arguments, len), kind)
         } else {
@@ -10005,7 +10375,7 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
-        let windowed = windows()
+        let windowed = prepared_graphics.is_none() && windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -10056,6 +10426,7 @@ impl State {
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0. What is held back runs before it.
                 unsettle_indirect(list);
+                if prepared_graphics.is_some() { list.leave_mesh(); }
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
@@ -10102,11 +10473,12 @@ impl State {
             step,
         };
         #[cfg(feature = "diagnostics")]
-        let sampling = kind == DISPATCH && !list.is_native_compute() && p.stages.first().is_some_and(|stage|
+        let sampling = !list.is_native_compute() && p.stages.iter().any(|stage|
             crate::capture::pass::for_shader(&stage.shader.hash).next().is_some());
         #[cfg(not(feature = "diagnostics"))]
         let sampling = false;
-        let joining = merge::on() && !sampling && !self.bindless_checkpoint && self.bindless_guard.is_none();
+        let joining = merge::on() && !sampling && prepared_graphics.is_none()
+            && !self.bindless_checkpoint && self.bindless_guard.is_none();
         let verdict;
         let joined = {
             let mut run = list.indirect_run();
@@ -10143,17 +10515,27 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.window_bound", &mut mark);
         if !joined {
-            let ran = match kind {
-                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
-                DISPATCH => {
-                    let bound = self.bind(list, p, true);
-                    if bound {
-                        note_defrag(p, None);
+            let ran = if let Some(graphics) = &prepared_graphics {
+                // SAFETY: the retained graphics pipeline was prepared on
+                // this list. The argument clamp only changes Compute state
+                // and the current PSO.
+                unsafe { list.list.SetPipelineState(graphics) };
+                self.host_pipeline = graphics.as_raw() as usize;
+                if kind == MESH { list.mesh_bound(); }
+                true
+            } else {
+                match kind {
+                    DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                    MESH => self.prepare_for(list, false, true),
+                    DISPATCH => {
+                        let bound = self.bind(list, p, true);
+                        if bound {
+                            note_defrag(p, None);
+                        }
+                        bound
                     }
-                    bound
+                    _ => false,
                 }
-                _ => false,
             };
             if !ran {
                 if list.bindless_recording().is_none() {
@@ -10183,7 +10565,27 @@ impl State {
                     self.mesh_scissor(list, true);
                 }
                 #[cfg(feature = "diagnostics")]
-                let samples = if sampling { self.sample_dispatch_textures(list, p) } else { Vec::new() };
+                let samples = if sampling { self.sample_pass_textures(list, p) } else { Vec::new() };
+                #[cfg(feature = "diagnostics")]
+                if sampling && matches!(kind, DISPATCH | MESH) && max == 1 && count.is_none() {
+                    use crate::capture::pass::{self, Binding};
+                    // Both native dispatch arguments are three DWORD group counts.
+                    const DISPATCH_BYTES: usize = std::mem::size_of::<D3D12_DISPATCH_ARGUMENTS>();
+                    const _: () = assert!(DISPATCH_BYTES == std::mem::size_of::<D3D12_DISPATCH_MESH_ARGUMENTS>());
+                    for request in p.stages.iter().flat_map(|stage| pass::for_shader(&stage.shader.hash)) {
+                        match request.binding {
+                            Binding::IndirectDispatch => list.sample_pass_indirect_dispatch(request, &bounded, at),
+                            Binding::IndirectSource => {
+                                if let Some(source) = pass::BufferRange::from_shadow(args.buffer.clone(), arguments, DISPATCH_BYTES as u64) {
+                                    list.sample_pass_buffer(request, &source, false, false);
+                                } else {
+                                    request.unavailable("no live Shadow for the indirect source range");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if let Some(guard) = &self.bindless_guard { guard.enable(list); }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
@@ -10199,7 +10601,7 @@ impl State {
                 };
                 if let Some(guard) = &self.bindless_guard { guard.disable(list); }
                 #[cfg(feature = "diagnostics")]
-                list.finish_dispatch_samples(&samples);
+                list.finish_pass_samples(&samples);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -10886,8 +11288,8 @@ fn retain_selector_constant(
 ) -> Option<std::sync::Arc<crate::bindless_snapshot::BoundConstant>> {
     if size == 0 || size > 65_536 { return None }
     let address = usize::try_from(address).ok()?;
-    let (buffer, gpu, upload) = if let Some((buffer, gpu)) = list.place_constant_backing(address, size as usize, true) {
-        (buffer, gpu, false)
+    let (buffer, gpu, cpu_copy) = if let Some((buffer, gpu)) = list.place_constant_backing(address, size as usize, true) {
+        (buffer, gpu, None)
     } else {
         let bytes = u64::from(size).next_multiple_of(256);
         let (buffer, cpu) = crate::host::host()?.upload_buffer_own(bytes)?;
@@ -10897,10 +11299,10 @@ fn retain_selector_constant(
             std::ptr::write_bytes(cpu, 0, bytes as usize);
             buffer.GetGPUVirtualAddress()
         };
-        list.defer_exact_copy(cpu, address as *const u8, size as usize);
-        (buffer, gpu, true)
+        let saved = list.defer_selector_constant(cpu, address as *const u8, size as usize);
+        (buffer, gpu, Some(saved))
     };
-    Some(std::sync::Arc::new(crate::bindless_snapshot::BoundConstant { buffer, gpu, size, stamp, upload }))
+    Some(std::sync::Arc::new(crate::bindless_snapshot::BoundConstant { buffer, gpu, size, stamp, cpu_copy }))
 }
 
 pub(crate) fn copy_aligned_srv(list: &HostList, source: &ID3D12Resource, offset: u64, dest: &ID3D12Resource, bytes: u64) {
@@ -10926,7 +11328,12 @@ fn view_disjoint_from_legacy_texture(list: &HostList, view: &View, address: u64,
     let check = |peer, size| list.disjoint_legacy_texture_peer((address, bytes), (peer, size));
     let resource = |guest: usize| {
         let guest = guest as This;
-        if !crate::resource::at_title_address(guest) { return true }
+        if guest.is_null() { return true }
+        if !crate::resource::at_title_address(guest) {
+            // A committed display SRV still conflicts with a UAV of the
+            // same resource. Heap ownership cannot prove those views disjoint.
+            return crate::resource::gpu_address(guest) != address;
+        }
         if let Some((data, bytes)) = crate::resource::buffer_bytes(guest) {
             return check(data as u64, bytes);
         }
@@ -10937,12 +11344,12 @@ fn view_disjoint_from_legacy_texture(list: &HostList, view: &View, address: u64,
         View::Constant(peer, size) => *peer == 0 || *size == 0 || check(*peer, u64::from(*size)),
         View::Shader(guest, _) => resource(*guest),
         View::Unordered(guest, counter, _) => resource(*guest) && resource(*counter),
-        View::Placed(_, desc, words) => {
+        View::Placed(unordered, desc, words) => {
             if let Some((peer, size)) = bounded_buffer_range(view) {
                 return check(peer, size);
             }
-            let peer = u64::from(words[10]) | u64::from(words[11]) << 32;
-            crate::resource::checked_placed_texture_alias_bytes(desc).is_some_and(|size| check(peer, size))
+            crate::resource::checked_placed_texture_alias_extent(*unordered, desc, words)
+                .is_some_and(|(peer, size)| check(peer, size))
         }
         View::Sampler(_) | View::ConsoleSampler(_) => true,
     }
@@ -10967,7 +11374,7 @@ fn unresolved_mapped_graphics_view(view: &View) -> bool {
 }
 
 pub(crate) enum PlacedDrawUavWrite {
-    Buffer { shadow: std::sync::Arc<crate::shadow::Shadow>, address: u64, bytes: u64 },
+    Buffer { shadow: std::sync::Arc<crate::shadow::Shadow>, address: u64, bytes: u64, slot: u32 },
     Texture { texture: std::sync::Arc<crate::resource::HostTexture>, resource: usize,
         address: u64, bytes: u64, slot: u32, native_format: u32, record: crate::descriptor::TableRecord },
 }
@@ -10975,6 +11382,29 @@ pub(crate) enum PlacedDrawUavWrite {
 fn retained_buffer_write(writes: &[PlacedDrawUavWrite], address: u64, bytes: u64) -> bool {
     writes.iter().any(|write| matches!(write, PlacedDrawUavWrite::Buffer { address: from, bytes: len, .. }
         if *from == address && *len == bytes))
+}
+
+fn retain_r32_uav_as_raw(
+    heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, slot: u32, handle: u64,
+    view: &View, writes: &[PlacedDrawUavWrite],
+) -> Option<crate::descriptor::TableRecord> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT};
+    if slot < host.count() || host.has_raw_twins() { return None }
+    let (address, bytes, mut desc) = crate::descriptor::host::bounded_typed_buffer_uav(view)?;
+    if desc.Format != DXGI_FORMAT_R32_UINT { return None }
+    let shadow = writes.iter().find_map(|write| match write {
+        PlacedDrawUavWrite::Buffer { shadow, address: from, bytes: len, slot: index }
+            if (*from, *len, *index) == (address, bytes, slot) => Some(shadow),
+        _ => None,
+    })?;
+    shadow.offset_in(address)?;
+    if shadow.left(address) < bytes { return None }
+    let record = crate::descriptor::TableRecord::retain_showing(heap, handle, view, slot, &shadow.buffer)?;
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+        NumElements: u32::try_from(bytes / 4).ok()?, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default()
+    };
+    host.typed_buffer_uav_at(slot, view, &shadow.buffer, shadow.offset(address), desc).then_some(record)
 }
 
 struct HeapBufferUav {
@@ -11953,13 +12383,26 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a native D3D12 adapter with a shader-visible raw twin heap"]
-    fn structured_raw_twin_and_ordinary_raw_uav_keep_view_bounds() -> anyhow::Result<()> {
+    #[ignore = "requires a D3D12 adapter with shader model 6.6"]
+    fn structured_raw_srv_and_ordinary_raw_uav_keep_view_bounds() -> anyhow::Result<()> {
+        raw_srv_and_uav_keep_view_bounds(false)
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 shader model 6.6 with RAW twins disabled"]
+    fn retained_r32_uint_uav_uses_raw_view_of_the_same_buffer_range() -> anyhow::Result<()> {
+        raw_srv_and_uav_keep_view_bounds(true)
+    }
+
+    fn raw_srv_and_uav_keep_view_bounds(typed: bool) -> anyhow::Result<()> {
         use super::*;
         use anyhow::{Context, ensure};
         use crate::{descriptor, object};
+        use xorcist_shader::emit::bindless::RawSelectorInput;
 
         let host = crate::host::host().context("native D3D12 adapter")?;
+        let (adapter, _) = host.adapter_name().context("adapter name")?;
+        let _ = host.log_messages();
         let null: This = std::ptr::null();
         let mut dev = null;
         crate::device::note_runtime_build(crate::device::NEWER_LAYOUT_BUILD);
@@ -11971,8 +12414,11 @@ mod tests {
         assert_eq!(descriptor::create_heap(dev, heap_desc.as_ptr().cast(), &iid, &mut owner), 0);
         let heap = descriptor::heap(owner);
         let native = heap.host().context("native view heap")?;
-        ensure!(native.has_raw_twins());
         let index = xorcist_shader::emit::raw_views();
+        assert_eq!(native.has_raw_twins(), index != 0);
+        if std::env::var("XORCIST_RAW_VIEWS").as_deref() == Ok("0") {
+            assert_eq!(index, 0);
+        }
         assert_eq!(native.read_slot(index, true), Some(0));
         let handle = heap.handle(0).context("guest slot zero")?;
         let output_handle = heap.handle(1).context("guest slot one")?;
@@ -11984,8 +12430,9 @@ mod tests {
         let output = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         ensure!(!data.is_null() && !output.is_null());
         let payload = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff01];
-        // SAFETY: the four words at byte 16 are inside the private page.
+        // SAFETY: these words and the initialized output lie inside their private pages.
         unsafe {
+            data.cast::<u32>().add(11).write(0xdead_beef);
             std::ptr::copy_nonoverlapping(payload.as_ptr(), data.cast::<u32>().add(4), payload.len());
             output.cast::<u8>().write_bytes(0xad, 48);
         }
@@ -12006,34 +12453,73 @@ mod tests {
         uav[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS.0 as u32;
         uav[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
         uav[2] = 4;
-        uav[4] = 5;
+        uav[4] = 6;
         uav[8] = D3D12_BUFFER_UAV_FLAG_RAW.0 as u32;
         let output_address = output as u64;
         uav[10] = output_address as u32;
         uav[11] = (output_address >> 32) as u32;
+        if typed {
+            ensure!(!native.has_raw_twins());
+            uav[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32;
+            uav[8] = 0;
+        }
         descriptor::create_placed_uav(dev, &resource, &uav, output_handle);
         uav[4] = 9;
-        assert!(descriptor::host::bounded_raw_buffer_uav(&View::Placed(true, resource, uav)).is_none());
+        let oversized = View::Placed(true, resource, uav);
+        assert!(descriptor::host::bounded_raw_buffer_uav(&oversized).is_none());
+        assert!(descriptor::host::bounded_typed_buffer_uav(&oversized).is_none());
         let view = descriptor::view(handle).context("structured guest SRV")?;
         let write_view = descriptor::view(output_handle).context("raw guest UAV")?;
         ensure!(descriptor::host::structured_srv_for_raw_twin(&view));
+        assert!(!descriptor::host::structured_srv_has_exact_raw_window(&view, 20, 48));
+        assert!(!descriptor::host::structured_srv_has_exact_raw_window(&view, 16, 31));
         let list = host.new_list()?;
-        prepare_structured_raw_twin(&list, heap, native, 0, handle, &view).context("exact raw twin")?;
-        let write = heap_buffer_uav(heap, native, (1, output_handle, true), &write_view, HeapReadKind::RawUav)
-            .context("exact ordinary raw UAV")?;
-        ensure!(write.check(&list));
-        write.prepare(&list);
-        let shader = crate::hlsl::dxc_compile_for("structured raw twin", r#"
-cbuffer Indices : register(b0) { uint index; };
-[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=1,b0)")]
+        prepare_structured_raw_twin(&list, heap, native, 0, handle, &view).context("exact native RAW SRV")?;
+        let selector = RawSelectorInput { descriptor_index: index, byte_offset: 28, constant: false };
+        let outside = crate::bindless_snapshot::Source::resolve(&list, selector, heap, 0, handle, &view)
+            .context("out-of-bounds selector in a 16-byte SRV")?;
+        let extent = crate::bindless_snapshot::Source::resolve(&list, RawSelectorInput { byte_offset: u32::MAX, ..selector }, heap, 0, handle, &view)
+            .context("bounded RAW view size")?;
+        let stamp = (handle, descriptor::record_at(handle).context("guest SRV stamp")?);
+        let snapshot = crate::bindless_snapshot::Snapshot::record(&list, vec![outside, extent], vec![stamp])
+            .context("bounded selector checkpoint")?;
+        let output_index = if typed {
+            let (address, bytes, desc) = descriptor::host::bounded_typed_buffer_uav(&write_view).context("typed UAV range")?;
+            let (shadow, _, _) = descriptor::host::buffer_copy(&write_view).context("typed UAV backing")?;
+            let slot = native.dynamic_table(1).context("private UAV descriptor")?;
+            shadow.refresh(&list, address, bytes);
+            assert!(native.typed_buffer_uav_at(slot, &write_view, &shadow.buffer, shadow.offset(address), desc));
+            let writes = [PlacedDrawUavWrite::Buffer { shadow: shadow.clone(), address, bytes, slot }];
+            assert!(retain_r32_uav_as_raw(heap, native, 1, output_handle, &write_view, &writes).is_none());
+            assert!(retain_r32_uav_as_raw(heap, native, slot, output_handle, &write_view, &[]).is_none());
+            let record = retain_r32_uav_as_raw(heap, native, slot, output_handle, &write_view, &writes)
+                .context("RAW descriptor of private UAV range")?;
+            list.defer_native_descriptor(record);
+            shadow.shader_writes(&list, address, bytes, 0);
+            slot
+        } else {
+            let write = heap_buffer_uav(heap, native, (1, output_handle, true), &write_view, HeapReadKind::RawUav)
+                .context("exact ordinary raw UAV")?;
+            ensure!(write.check(&list));
+            write.prepare(&list);
+            index + 1
+        };
+        let shader = crate::hlsl::dxc_compile_for("structured RAW SRV bounds", r#"
+cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; };
+[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2,b0)")]
 [numthreads(1,1,1)]
 void main() {
-    ByteAddressBuffer input = ResourceDescriptorHeap[index];
-    RWByteAddressBuffer output = ResourceDescriptorHeap[index + 1];
+    ByteAddressBuffer input = ResourceDescriptorHeap[inputIndex];
+    RWByteAddressBuffer output = ResourceDescriptorHeap[outputIndex];
     uint bytes;
     input.GetDimensions(bytes);
     output.Store4(0, input.Load4(0));
     output.Store(16, bytes);
+    output.Store(20, input.Load(28));
+    output.Store(24, 0xffffffff);
+    DeviceMemoryBarrier();
+    uint previous;
+    output.InterlockedOr(0, 0x80000000, previous);
 }
 "#, "main", "cs_6_6")?;
         // SAFETY: the open list and its resources belong to the same device.
@@ -12047,7 +12533,7 @@ void main() {
             list.list.SetDescriptorHeaps(&[Some(native.heap.clone())]);
             list.list.SetComputeRootSignature(&root);
             list.list.SetPipelineState(&pso);
-            list.list.SetComputeRoot32BitConstant(0, index, 0);
+            list.list.SetComputeRoot32BitConstants(0, 2, [index, output_index].as_ptr().cast(), 0);
             list.list.Dispatch(1, 1, 1);
             list.keep(&root);
             list.keep(&pso);
@@ -12057,12 +12543,19 @@ void main() {
         // SAFETY: the synchronous submission published the UAV and the test owns the full page.
         let actual = unsafe { std::slice::from_raw_parts(output.cast::<u32>(), 12) };
         assert_eq!(&actual[..4], &[0xadad_adad; 4]);
-        assert_eq!(&actual[4..8], &payload);
+        assert_eq!(&actual[4..8], &[payload[0] | 0x8000_0000, payload[1], payload[2], payload[3]]);
         assert_eq!(actual[8], 16);
-        assert_eq!(&actual[9..], &[0xadad_adad; 3]);
+        assert_eq!(actual[9], 0);
+        assert_eq!(&actual[10..], &[0xadad_adad; 2]);
+        let proof = snapshot.take_proof().context("completed selector checkpoint")?;
+        assert_eq!(proof.observed(selector), Some(actual[9]));
+        assert_eq!(proof.observed(RawSelectorInput { byte_offset: u32::MAX, ..selector }), Some(actual[8]));
         assert_eq!(host.log_messages(), None);
+        eprintln!("{adapter}: Thin={}, typed UAV={typed}, raw twins={}, dimensions={}, Load(28)={}",
+            crate::list::thin::on(), native.has_raw_twins(), actual[8], actual[9]);
 
         drop(list);
+        if typed { native.release(native.id(), output_index, 1, true); }
         let release = object::slot::<extern "system" fn(object::This) -> u32>;
         for object in [owner, dev] {
             release(object, 0x10)(object);
@@ -12071,6 +12564,57 @@ void main() {
         assert_ne!(unsafe { VirtualFree(data, 0, MEM_RELEASE) }, 0);
         // SAFETY: the output has been published and compared.
         assert_ne!(unsafe { VirtualFree(output, 0, MEM_RELEASE) }, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Gen9 direct-heap null SRV fixture and a graphics adapter"]
+    fn bindless_null_texture_slots_are_admitted_without_a_backing() -> anyhow::Result<()> {
+        use super::*;
+        use anyhow::{Context, ensure};
+        use crate::{descriptor, object};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+
+        let path = std::env::var_os("XORCIST_NULL_SRV_FIXTURE").context("Gen9 null SRV fixture path")?;
+        let bytes = std::fs::read(path)?;
+        let shader = xorcist_shader::emit::translate(&bytes)?;
+        let reads = xorcist_shader::emit::bindless::prove(&bytes, &shader).context("shader heap reads")?;
+        ensure!(reads.len() == 9, "expected nine texture reads: {reads:?}");
+        let host = crate::host::host().context("D3D12 host")?;
+        let (adapter, _) = host.adapter_name().context("D3D12 adapter")?;
+        eprintln!("Checking null texture admission on {adapter}");
+        let null: This = std::ptr::null();
+        struct GuestHeap(This);
+        impl Drop for GuestHeap {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    object::slot::<extern "system" fn(This) -> u32>(self.0, 0x10)(self.0);
+                }
+            }
+        }
+        let mut owner = GuestHeap(null);
+        let heap_desc = [0u32, 9, 1, 0, 0, 0, 0, 0];
+        let iid = ID3D12DescriptorHeap::IID;
+        let iid = object::guid(iid.data1, iid.data2, iid.data3, iid.data4);
+        ensure!(descriptor::create_heap(null, heap_desc.as_ptr().cast(), &iid, &mut owner.0) == 0);
+        let heap = descriptor::heap(owner.0);
+        let shapes = [D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DMS,
+            D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY];
+        for (index, shape) in shapes.into_iter().enumerate() {
+            let handle = heap.handle(index as u32).context("null view slot")?;
+            let view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                ViewDimension: shape, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+            descriptor::create_srv(null, null, (&raw const view).cast(), handle);
+        }
+        let mut state = State::default();
+        state.heaps = [owner.0 as usize, 0];
+        let list = host.new_list()?;
+        let mut sparse_reads = std::collections::BTreeSet::new();
+        state.prepare_mapped_bindless_reads(&list, true, (&TablePlan::new(&[], &[]), &[]),
+            (&[0; 8], &reads, &mut sparse_reads, false), (&mut Vec::new(), &mut Vec::new()))
+            .context("explicit null textures were refused")?;
+        ensure!(sparse_reads.is_empty());
         Ok(())
     }
 
@@ -12420,13 +12964,388 @@ void main() {
     }
 
     #[test]
-    fn a_direct_draw_may_checkpoint_on_either_console() {
+    fn selector_checkpoint_admission_is_independent_of_console_profile() {
         let before = crate::console::current();
+        let direct = !crate::list::thin::on();
         crate::console::set(crate::console::Console::SeriesS);
-        let state = super::State::default();
-        let (plain, mesh) = (state.checkpoint_draw(false), state.checkpoint_draw(true));
+        let series_s = super::State::checkpoint_draw();
+        crate::console::set(crate::console::Console::SeriesX);
+        let series_x = super::State::checkpoint_draw();
         crate::console::set(before);
-        assert!(plain && mesh);
+        assert_eq!(series_s, series_x);
+        assert_eq!(series_x, direct || crate::queue::cuts());
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 descriptor heaps"]
+    fn guarded_sparse_table_keeps_incompatible_views_out_of_texture_rows() -> anyhow::Result<()> {
+        use super::*;
+        use anyhow::{Context, ensure};
+        use crate::{descriptor, object, resource};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_SAMPLE_DESC};
+        let host = crate::host::host().context("native Direct adapter")?;
+        let null = std::ptr::null();
+        let (guest, handle) = descriptor::test_view_heap(13);
+        let heap = descriptor::heap(guest);
+        descriptor::create_uav(null, null, null, &[42, 8, 0, 0, 0, 0, 0, 0, 0, 0], handle);
+        let srv = heap.handle(1).context("second descriptor")?;
+        descriptor::create_srv(null, null, &[28, 4, 5768, 0, 0, 1, 0, 0, 0, 0], srv);
+        let placed = heap.handle(2).context("placed buffer descriptor")?;
+        let buffer = [1, 0, 0, 0, 2044, 0, 1, 65537, 0, 1, 0, 1, 0, 0];
+        let placed_srv = [0, 1, 5768, 0, 0, 0, 1, 2044, 0, 0, 0x10000, 0, 0, 0, 0, 0];
+        descriptor::create_placed_srv(null, &buffer, &placed_srv, placed);
+        let empty = heap.handle(3).context("canonical empty descriptor")?;
+        descriptor::create_srv(null, null, &[42, 1, 5768, 0, 0, 0, 0, 0, 0, 0], empty);
+        let volume = heap.handle(4).context("placed volume descriptor")?;
+        let texture3d = [4, 0, 0, 0, 17, 0, 17, 65553, 10, 1, 0, 261, 3145728, 0];
+        let view3d = [10, 8, 5768, 0, 0, 1, 0, 0, 0, 0, 0x20000, 0, 0, 0, 0, 3];
+        descriptor::create_placed_srv(null, &texture3d, &view3d, volume);
+        let untagged = heap.handle(6).context("untagged descriptor slot")?;
+        // SAFETY: this test owns the heap and writes exactly one record.
+        unsafe { (untagged as *mut [u32; 3]).write_unaligned([131081, 0, 0]) };
+        let tile = crate::pagebuf::TILE as u32;
+        let uint_page = 1 + 3_686_400u32.div_ceil(tile);
+        let section = crate::gpu_va::OrdinarySectionFixture::new(uint_page + 1);
+        let formats = [(7, 61, 32, 256, 8192), (8, 41, 1280, 720, 3_686_400)];
+        let mut expected = Vec::new();
+        for (slot, format, width, height, bytes) in formats {
+            let address = section.address((slot as usize - 7) * tile as usize);
+            let colour = heap.handle(slot).context("ordered colour descriptor")?;
+            let colour_desc = [3, 0, 4096, 0, width, 0, height, 65537, format, 1, 0, 258, 0x300004, 0];
+            let colour_view = [format, 4, 5768, 0, 0, 1, 0, 0, 0, 0, address as u32, (address >> 32) as u32, 0, 0, 0, 0];
+            descriptor::create_placed_srv(null, &colour_desc, &colour_view, colour);
+            expected.push((address, bytes));
+        }
+        let uint_address = section.address(uint_page as usize * tile as usize);
+        let uint = heap.handle(5).context("UINT Texture2D descriptor")?;
+        let uint_desc = [3, 0, 4096, 0, 32, 0, 256, 65537, 42, 1, 0, 258, 0x300004, 0];
+        let uint_view = [42, 4, 5768, 0, 0, 1, 0, 0, 0, 0,
+            uint_address as u32, (uint_address >> 32) as u32, 0, 0, 0, 0];
+        descriptor::create_placed_srv(null, &uint_desc, &uint_view, uint);
+        let constant = heap.handle(9).context("constant buffer descriptor")?;
+        let address = section.address(0);
+        descriptor::create_cbv(null, &[address as u32, (address >> 32) as u32, 256, 0], constant);
+        let depth_handle = heap.handle(10).context("depth attachment SRV")?;
+        let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let depth_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 32,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+        };
+        let guid = ID3D12Resource::IID;
+        let iid = object::guid(guid.data1, guid.data2, guid.data3, guid.data4);
+        let mut depth = null;
+        ensure!(resource::create_committed(null, (&raw const properties).cast(), 0, (&raw const depth_desc).cast(),
+            DEPTH_WRITE, null.cast(), &iid, &mut depth) == 0, "depth attachment resource");
+        let depth_view = [DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS.0 as u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
+        descriptor::create_srv(null, depth, &depth_view, depth_handle);
+        let depth_array_handle = heap.handle(11).context("first depth array slice SRV")?;
+        let array_bytes = 393_216;
+        let memory = vec![0u8; (array_bytes + crate::pagebuf::TILE) as usize];
+        let address = (memory.as_ptr() as u64).next_multiple_of(crate::pagebuf::TILE);
+        let depth_array_desc = D3D12_RESOURCE_DESC {
+            Width: 256, Height: 256, DepthOrArraySize: 3, Format: DXGI_FORMAT_R16_TYPELESS,
+            Flags: D3D12_RESOURCE_FLAGS(0x8030_0006u32 as i32), ..depth_desc
+        };
+        let mut depth_array = null;
+        ensure!(resource::create_at_address(null, address, (&raw const depth_array_desc).cast(), 0, null.cast(),
+            &iid, &mut depth_array) == 0, "placed depth array");
+        let depth_array_view = [DXGI_FORMAT_R16_UNORM.0 as u32, 5, 5768, 0, 0, 1, 0, 1, 0, 0];
+        descriptor::create_srv(null, depth_array, &depth_array_view, depth_array_handle);
+        let later_depth_slice = heap.handle(12).context("later depth array slice SRV")?;
+        let mut later_depth_view = depth_array_view;
+        later_depth_view[6] = 1;
+        descriptor::create_srv(null, depth_array, &later_depth_view, later_depth_slice);
+        expected.push((address, array_bytes));
+        let mut state = State::default();
+        state.heaps[0] = guest as usize;
+        state.depth = depth as usize;
+        state.depth_state = DEPTH_WRITE;
+        let reads = (0..13).map(|index| (index, 2)).collect();
+        let unchecked = host.new_list()?;
+        let uint_as_float = std::collections::BTreeSet::from([(5, 2)]);
+        assert!(state.sparse_texture_table(&unchecked, &uint_as_float, &mut Vec::new(), (false, false), None).is_none());
+        let depth_overlap = std::collections::BTreeSet::from([(10, 2)]);
+        assert!(state.sparse_texture_table(&unchecked, &depth_overlap, &mut Vec::new(), (false, false), None).is_none());
+        let unrepresentable = std::collections::BTreeSet::from([(12, 2)]);
+        assert!(state.sparse_texture_table(&unchecked, &unrepresentable, &mut Vec::new(), (false, false), None).is_none());
+        let list = host.new_list()?;
+        let mut ordered = Vec::new();
+        state.sparse_texture_table(&list, &reads, &mut ordered, (true, false), None)
+            .context("guarded table with a Texture2D and incompatible candidates")?;
+        assert_eq!(list.native_descriptor_count(), 13);
+        assert_eq!(ordered, expected);
+        list.close();
+        host.execute(&[&list]);
+        assert!(matches!(descriptor::view(handle), Some(View::Unordered(..))));
+        assert!(matches!(descriptor::view(placed), Some(View::Placed(false, _, _))));
+        assert!(matches!(descriptor::view(constant), Some(View::Constant(..))));
+        ensure!(host.log_messages().is_none(), "D3D12 rejected the guarded sparse table");
+        descriptor::test_release_heap(guest);
+        resource::resource_release(depth_array);
+        resource::resource_release(depth);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with Shader Model 6.6 and the debug layer"]
+    fn sparse_display_srv_reads_the_original_rtv_backing() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::DisplayDcc)
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with Shader Model 6.6 and the debug layer"]
+    fn sparse_display_srv_reads_the_original_rtv_without_compression() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::DisplayWithoutCompression)
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with Shader Model 6.6 and the debug layer"]
+    fn sparse_placed_r8_srv_reads_the_original_rtv_mip() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::PlacedR8)
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with Shader Model 6.6 and the debug layer"]
+    fn sparse_placed_a8_srv_reads_the_original_rtv_alpha() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::PlacedA8)
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with Shader Model 6.6 and the debug layer"]
+    fn sparse_placed_bgra_srv_reads_the_original_rtv() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::PlacedBgra)
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with Shader Model 6.6 and the debug layer"]
+    fn sparse_placed_fp16_srv_reads_the_original_rtv_and_rtv_uav_mip() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::PlacedFp16)?;
+        sparse_colour_target_reads_original_texture(ColourTarget::PlacedMippedFp16)
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12 with typed UAV stores, Shader Model 6.6 and the debug layer"]
+    fn sparse_placed_r11g11b10_srv_reads_a_written_uav_mip() -> anyhow::Result<()> {
+        sparse_colour_target_reads_original_texture(ColourTarget::PlacedR11)
+    }
+
+    enum ColourTarget { DisplayDcc, DisplayWithoutCompression, PlacedR8, PlacedA8, PlacedBgra, PlacedR11, PlacedFp16, PlacedMippedFp16 }
+
+    fn sparse_colour_target_reads_original_texture(target: ColourTarget) -> anyhow::Result<()> {
+        use super::*;
+        use anyhow::{Context, ensure};
+        use crate::{descriptor, object, resource};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+
+        let host = crate::host::host().context("native Direct adapter")?;
+        let (adapter, _) = host.adapter_name().context("adapter name")?;
+        let null = std::ptr::null();
+        let (guest, handle) = descriptor::test_view_heap(1);
+        let heap = descriptor::heap(guest);
+        let native_heap = heap.host().context("shader-visible heap")?;
+        let uav_only = matches!(target, ColourTarget::PlacedR11);
+        let placed = !matches!(target, ColourTarget::DisplayDcc | ColourTarget::DisplayWithoutCompression);
+        let (width, height, format, mips, mip, flags, bytes, texel) = match target {
+            ColourTarget::DisplayDcc =>
+                (3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0, 0x00c0_0005, 33_619_968, [1.0, 0.0, 1.0, 1.0]),
+            ColourTarget::DisplayWithoutCompression =>
+                (1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0, 0x0030_0005, 8_847_360, [1.0, 0.0, 1.0, 1.0]),
+            ColourTarget::PlacedR8 =>
+                (4096, 4096, DXGI_FORMAT_R8_UNORM, 4, 3, 0x0030_0005, 22_282_240, [1.0, 0.0, 0.0, 1.0]),
+            ColourTarget::PlacedA8 =>
+                (3840, 2160, DXGI_FORMAT_A8_UNORM, 1, 0, 0x0030_0001, 8_847_360, [0.0, 0.0, 0.0, 85.0 / 255.0]),
+            ColourTarget::PlacedBgra =>
+                (2048, 2048, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 0x0030_0001, 16_777_216, [1.0, 0.0, 0.0, 1.0]),
+            ColourTarget::PlacedR11 =>
+                (640, 360, DXGI_FORMAT_R11G11B10_FLOAT, 5, 4, 0x0030_0004, 1_237_760, [1.0, 0.0, 0.0, 1.0]),
+            ColourTarget::PlacedFp16 =>
+                (256, 256, DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 0, 0x0030_0001, 524_288, [0.25, 0.5, 0.75, 1.0]),
+            ColourTarget::PlacedMippedFp16 =>
+                (300, 200, DXGI_FORMAT_R16G16B16A16_FLOAT, 3, 2, 0x0030_0005, 1_114_112, [0.25, 0.5, 0.75, 1.0]),
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width, Height: height,
+            DepthOrArraySize: 1, MipLevels: mips, Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(if uav_only { 0x102 } else { 0 }),
+            Flags: D3D12_RESOURCE_FLAGS(flags), ..Default::default()
+        };
+        let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let guid = ID3D12Resource::IID;
+        let iid = object::guid(guid.data1, guid.data2, guid.data3, guid.data4);
+        let mut target = null;
+        let memory = placed.then(|| vec![0u8; (bytes + crate::pagebuf::TILE) as usize]);
+        let created = if let Some(memory) = &memory {
+            let address = (memory.as_ptr() as u64).next_multiple_of(crate::pagebuf::TILE);
+            resource::create_at_address(null, address, (&raw const desc).cast(), 0, null.cast(), &iid, &mut target)
+        } else {
+            resource::create_committed(null, (&raw const properties).cast(), 8, (&raw const desc).cast(),
+                0, null.cast(), &iid, &mut target)
+        };
+        ensure!(created == 0, "Gen9 colour target resource");
+        let backing = resource::host_copy(target).context("original native colour target")?;
+        let srv = [format.0 as u32, 4, 5768, 0, mip, 1, 0, 0, 0, 0];
+        let address = resource::gpu_address(target);
+        assert_eq!(resource::sparse_colour_target_srv_extent(target, &srv, &backing), Some((address, bytes)));
+        let mut outside_mips = srv;
+        outside_mips[4] = u32::from(mips);
+        assert_eq!(resource::sparse_colour_target_srv_extent(target, &outside_mips, &backing), None);
+        let mut wrong_view = srv;
+        wrong_view[0] = 42;
+        assert_eq!(resource::sparse_colour_target_srv_extent(target, &wrong_view, &backing), None);
+        descriptor::create_srv(null, target, &srv, handle);
+
+        if uav_only {
+            write_sparse_test_uav(host, target, &backing, format, mip)?;
+        } else {
+            let producer = host.new_list()?;
+            let rtv_heap: ID3D12DescriptorHeap;
+            crate::list::ensure_state(&producer, target, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+            let clear = if format == DXGI_FORMAT_A8_UNORM { [0.0, 1.0, 0.0, texel[3]] } else { texel };
+            // SAFETY: the original backing is an RTV resource and both it and
+            // the descriptor heap are retained through completion of this list.
+            unsafe {
+                rtv_heap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default()
+                })?;
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                let view = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 },
+                    },
+                };
+                host.device.CreateRenderTargetView(&backing.texture, Some(&view), rtv);
+                producer.list.ClearRenderTargetView(rtv, &clear, None);
+            }
+            producer.changed_something();
+            producer.close();
+            host.execute(&[&producer]);
+        }
+
+        let consumer = host.new_list()?;
+        assert!(!view_disjoint_from_legacy_texture(&consumer, &View::Unordered(target as usize, 0, None),
+            address, bytes));
+        let mut state = State::default();
+        state.heaps[0] = guest as usize;
+        state.targets.push(target as usize);
+        let mut ordered = Vec::new();
+        let reads = [(0, 2)].into_iter().collect();
+        let overlap = host.new_list()?;
+        assert!(state.sparse_texture_table(&overlap, &reads, &mut ordered, (false, false), None).is_none());
+        state.sparse_texture_table(&overlap, &reads, &mut ordered, (true, false), None)
+            .context("guarded table with an overlapping render target candidate")?;
+        assert!(ordered.is_empty());
+        assert_eq!(overlap.native_descriptor_count(), 1);
+        state.targets.clear();
+        let table = state.sparse_texture_table(&consumer, &reads, &mut ordered, (true, false), None)
+            .context("guarded colour target SRV")?;
+        assert_eq!(ordered, [(address, bytes)]);
+        let shader = crate::hlsl::dxc_compile_for("sparse colour target SRV", r#"
+ByteAddressBuffer table: register(t0);
+RWByteAddressBuffer output: register(u0);
+[RootSignature("RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), SRV(t0), UAV(u0)")]
+[numthreads(1,1,1)]
+void main() {
+    Texture2D<float4> view = ResourceDescriptorHeap[table.Load(20)];
+    uint width, height;
+    view.GetDimensions(width, height);
+    output.Store4(0, asuint(view.Load(int3(0, 0, 0))));
+    output.Store4(16, asuint(view.Load(int3(width - 1, height - 1, 0))));
+}
+"#, "main", "cs_6_6")?;
+        let output = host.uav_buffer_now(32).context("sample output")?;
+        let readback = consumer.native_direct_read_back(32).context("sample readback")?;
+        // SAFETY: pipeline, heap, output and readback use the same device.
+        // The list retains the SRV lease and transitions the original texture.
+        let (_root, _pso) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &shader)?;
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })?;
+            let barrier = crate::host::transition;
+            consumer.list.ResourceBarrier(&[barrier(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            consumer.list.SetDescriptorHeaps(&[Some(native_heap.heap.clone())]);
+            consumer.list.SetComputeRootSignature(&root);
+            consumer.list.SetPipelineState(&pso);
+            consumer.list.SetComputeRootShaderResourceView(0, table);
+            consumer.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            consumer.list.Dispatch(1, 1, 1);
+            consumer.list.ResourceBarrier(&[barrier(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            consumer.list.CopyBufferRegion(readback.resource(), readback.offset(), &output, 0, 32);
+            (root, pso)
+        };
+        consumer.close();
+        host.execute(&[&consumer]);
+        // SAFETY: the fence covers the two sampled float4 values.
+        let actual = unsafe { std::slice::from_raw_parts(readback.data().cast::<f32>(), 8) };
+        assert_eq!(&actual[..4], &texel);
+        assert_eq!(&actual[4..], &texel);
+        ensure!(host.log_messages().is_none(), "D3D12 rejected colour target sampling");
+        drop(consumer);
+        descriptor::test_release_heap(guest);
+        resource::resource_release(target);
+        eprintln!("{adapter} Thin={}: sampled two texels from mip {mip} of the original colour resource", crate::list::thin::on());
+        Ok(())
+    }
+
+    fn write_sparse_test_uav(
+        host: &crate::host::Host, target: crate::object::This, backing: &crate::resource::HostTexture,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, mip: u32,
+    ) -> anyhow::Result<()> {
+        use super::*;
+        let shader = crate::hlsl::dxc_compile_for("sparse colour UAV producer", r#"
+RWTexture2D<float3> target : register(u0);
+[RootSignature("DescriptorTable(UAV(u0))")]
+[numthreads(1,1,1)]
+void main() {
+    uint width, height;
+    target.GetDimensions(width, height);
+    target[uint2(0, 0)] = float3(1, 0, 0);
+    target[uint2(width - 1, height - 1)] = float3(1, 0, 0);
+}
+"#, "main", "cs_6_6")?;
+        let list = host.new_list()?;
+        crate::list::ensure_state(&list, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32);
+        // SAFETY: the original backing, descriptor heap and pipeline remain
+        // live through execution. The UAV names the chosen mip of that backing.
+        let (_heap, _root, _pso) = unsafe {
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+            })?;
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 },
+                },
+            };
+            host.device.CreateUnorderedAccessView(&backing.texture, None, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &shader)?;
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })?;
+            list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.Dispatch(1, 1, 1);
+            (heap, root, pso)
+        };
+        list.changed_something();
+        list.close();
+        host.execute(&[&list]);
+        Ok(())
     }
 
     #[test]
@@ -13060,7 +13979,7 @@ void main() {
                 &[RECT { right: 1, bottom: 1, ..Default::default() }],
             );
             state.set_blend_factor(host_list, Some(&[0.5; 4]));
-            state.set_stencil_ref(host_list, 1);
+            state.set_stencil_ref(Some(host_list), 1);
             state.set_depth_bounds(host_list, 0.25, 0.75);
             state.host_pipeline = 1;
             state.host_roots = [1; 2];

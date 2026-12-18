@@ -7,6 +7,9 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum HtileWrite {
     Clear { depth_bits: Option<u32>, stencil: Option<u8> },
+    /// An encoded Raw Expanded write to the specified planes and active
+    /// tile spans. The sample producer, queue order and native state are
+    /// tracked separately. Padding outside the stores keeps its old bytes.
     Expanded { planes: u32 },
     DiscardedExpanded,
 }
@@ -34,7 +37,23 @@ pub struct ContentStamp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Content, ContentStamp};
+    use super::{Content, ContentStamp, HtileWrite};
+
+    #[test]
+    fn expanded_htile_only_covers_its_published_store_and_named_planes() {
+        let content = Content::new(65536);
+        let tag = HtileWrite::Expanded { planes: 1 };
+        assert!(!tag.preserves(false));
+        assert!(tag.preserves(true));
+        content.publish_write(0..32, true, Some(tag));
+        content.publish_write(64..96, true, Some(tag));
+        assert_eq!(content.covering_htile_write(0..32), Some(tag));
+        assert_eq!(content.covering_htile_write(0..96), None);
+        content.publish(8..12, false);
+        assert_eq!(content.covering_htile_write(0..32), None);
+        assert_eq!(content.covering_htile_write(12..32), Some(tag));
+        assert_eq!(content.covering_htile_write(64..96), Some(tag));
+    }
 
     #[test]
     fn overlapping_publications_preserve_unwritten_ranges_and_producers() {

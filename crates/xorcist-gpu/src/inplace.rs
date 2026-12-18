@@ -1292,24 +1292,28 @@ pub(crate) fn spans_sections(start: usize, len: usize) -> bool {
 /// Retain the exact physical page through an ordinary XMem view. The
 /// imported resource is a copy source only; it is never passed to
 /// UpdateTileMappings.
-pub(crate) fn native_buffer_tile(device: &ID3D12Device, address: u64) -> Option<std::sync::Arc<crate::gpu_va::Backing>> {
-    let start = usize::try_from(address).ok()?;
+pub(crate) fn native_buffer_tile(device: &ID3D12Device, address: u64) -> Result<std::sync::Arc<crate::gpu_va::Backing>, NativeImportError> {
+    let start = usize::try_from(address)
+        .map_err(|_| NativeImportError::NotOpenable("address does not fit the host address space".to_owned()))?;
     let (identity, offset, content, mappings, representations, orders) = {
         let current = views();
-        let (identity, offset) = importable_run_in(&current, start, K64)?;
-        let section = current.sections.get(&identity.handle)?;
+        let (identity, offset) = importable_run_in(&current, start, K64)
+            .ok_or_else(|| NativeImportError::NotOpenable("tile is outside a native-importable section run".to_owned()))?;
+        let section = current.sections.get(&identity.handle)
+            .ok_or_else(|| NativeImportError::NotOpenable("tile section is no longer registered".to_owned()))?;
         (identity, offset, section.content.clone(), section.mappings.clone(), section.gpu_pages.clone(), section.queue_orders.clone())
     };
     let mut representations = representations.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(backing) = representations.get(&offset).and_then(|weak| weak.upgrade()) {
-        return Some(backing);
+        return Ok(backing);
     }
-    let source = place_section(device, address, K64 as u64, None).ok()?;
+    let source = place_section(device, address, K64 as u64, None)?;
     #[cfg(feature = "diagnostics")]
     crate::replay::record::register_ordinary_page_import(&source.buffer, &source.heap);
-    let backing = crate::gpu_va::Backing::ordinary(device, identity, offset, content, mappings, orders, source)?;
+    let backing = crate::gpu_va::Backing::ordinary(device, identity, offset, content, mappings, orders, source)
+        .map_err(|error| NativeImportError::Placement(format!("could not create the ordinary GPU tile backing: {error}")))?;
     representations.insert(offset, std::sync::Arc::downgrade(&backing));
-    Some(backing)
+    Ok(backing)
 }
 
 pub(crate) fn cpu_aliases_for_page(identity: SectionIdentity, offset: u64) -> Vec<usize> {
@@ -1575,6 +1579,15 @@ fn shader_gap(at: usize, len: usize, allow_private: bool) -> bool {
             || !(allow_private && info.Type == mem::MEM_PRIVATE || matches!(info.State, mem::MEM_FREE | mem::MEM_RESERVE))
         {
             return false;
+        }
+        // VirtualQuery splits a private allocation at each change of page
+        // protection. The rest of the same allocation is also unaliased.
+        if allow_private && info.Type == mem::MEM_PRIVATE && next < end
+            && let Some((allocation, stop)) = mem::private_allocation(cursor)
+            && allocation == info.AllocationBase as usize && stop >= next
+        {
+            cursor = stop;
+            continue;
         }
         cursor = next;
     }
@@ -2505,6 +2518,31 @@ pub(crate) fn tick() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn private_shader_gap_spans_protection_changes_and_excludes_section_views() {
+        let bytes = 4 * K64;
+        // SAFETY: this test owns the virtual allocation and releases it below.
+        let base = unsafe { mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let at = base as usize;
+        let mut old = 0;
+        // SAFETY: one interior portion of the live allocation and a valid output.
+        let protected = unsafe { mem::VirtualProtect((at + K64) as *const _, K64, mem::PAGE_READONLY, &mut old) };
+        let whole = mem::private_allocation(at + K64);
+        let unaliased = unaliased_shader_gap(at, bytes);
+        let unmapped = unmapped_shader_gap(at, bytes);
+        // SAFETY: no live use of this allocation remains.
+        assert_ne!(unsafe { mem::VirtualFree(base, 0, mem::MEM_RELEASE) }, 0);
+        assert_ne!(protected, 0);
+        assert_eq!(whole, Some((at, at + bytes)));
+        assert!(unaliased);
+        assert!(!unmapped);
+        let mapped = crate::gpu_va::OrdinarySectionFixture::new(1);
+        let address = mapped.address(0) as usize;
+        assert_eq!(mem::private_allocation(address), None);
+        assert!(!unaliased_shader_gap(address, K64));
+    }
 
     #[test]
     fn alias_page_range_matches_per_page_lookup() {

@@ -7,7 +7,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 use windows_sys::core::{PCWSTR, w};
 
-pub const CAPTION: PCWSTR = w!("Xorcist");
+pub const CAPTION: PCWSTR = w!("xorcist");
 pub const TITLE_PROC: PCWSTR = w!("xorcist.wndproc");
 
 /// Shared large and small icons from separate group resources. Windows

@@ -6,7 +6,7 @@ Run the public Win32 reference and the matching Xorcist tests from PowerShell on
 & .\tests\conformance\memory\run.ps1
 ```
 
-The runner discovers `vcvars64.bat`, compiles and runs the reference executable, then runs the existing XMem unit suite serially and verifies each required result. `-OutputDirectory` controls where the executable and combined log go and defaults to a unique temporary directory. `-CargoTargetDirectory` can reuse an existing build cache. Its default is inside the output directory. Game assets, console tooling, and a DevKit are unnecessary.
+The runner discovers `vcvars64.bat`, compiles and runs the reference executable, then runs the existing XMem unit suite serially and verifies each required result. `-OutputDirectory` controls where the executable and combined log go and defaults to a unique temporary directory. `-CargoTargetDirectory` can reuse an existing build cache. Its default is inside the output directory. Game assets, GDKX, and a DevKit are unnecessary.
 
 | Independent Win32 reference | Matching Xorcist regression | Comparison |
 |---|---|---|

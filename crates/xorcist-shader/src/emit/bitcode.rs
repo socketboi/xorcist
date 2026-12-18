@@ -30,6 +30,8 @@ pub(crate) enum Tag {
     TypedByView,
     /// A wave read whose source is a set bit of the active ballot, or this lane.
     ActiveLaneRead,
+    /// A wave query choosing one still-pending descriptor from its lane inputs.
+    PartitionedTextureIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -238,13 +240,10 @@ pub(crate) struct Module {
     tags: HashMap<u32, Tag>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
-    #[cfg(any(test, feature = "diagnostics"))]
     group_values: std::collections::HashSet<V>,
-    #[cfg(any(test, feature = "diagnostics"))]
     group_split_values: std::collections::HashSet<V>,
 }
 
-#[cfg(any(test, feature = "diagnostics"))]
 mod group;
 
 impl Module {
@@ -535,7 +534,7 @@ impl Module {
     /// Retains proof tags and, when requested, tags used by the census.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && (matches!(tag, Tag::TypedByView | Tag::ActiveLaneRead) || census::enabled())
+            && (matches!(tag, Tag::TypedByView | Tag::ActiveLaneRead | Tag::PartitionedTextureIndex) || census::enabled())
         {
             self.tags.insert(i, tag);
         }

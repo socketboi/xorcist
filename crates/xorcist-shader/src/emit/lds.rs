@@ -717,7 +717,6 @@ pub(super) fn folded_barrier_retirement(
 /// integer reduction whose operations return no old LDS value. Across a
 /// barrier a thread can read another thread's writes. Without the epoch proof
 /// one footprint spans the whole CFG, including back edges and sibling branches.
-#[cfg(any(test, feature = "diagnostics"))]
 pub(super) fn independent_group_lds(
     p: &Program,
     st: &Structured,

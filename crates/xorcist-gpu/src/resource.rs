@@ -998,6 +998,24 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     (format != own && format != target_format(own)).then_some(own)
 }
 
+/// A default single-slice Texture2D UAV inherits its typed host format.
+/// Descriptor classification can ask before the texture has been materialised.
+#[cfg(windows)]
+pub(crate) fn default_texture_2d_uav_format(this: This) -> Option<u32> {
+    let desc = &resource(this).desc;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if desc.dimension != 3 || desc.depth_or_array_size != 1 || desc.flags & (DEPTH | UNORDERED) != UNORDERED {
+        return None;
+    }
+    let format = target_format(pc_format(desc.format));
+    // These allocations have typeless host backing and require an explicit view.
+    if SRGB.iter().any(|&(srgb, _)| srgb == format) || (matches!(format, 16 | 17) && placed_colour_uav_layout(desc)) {
+        return None;
+    }
+    Some(format)
+}
+
 /// Depth formats with their typeless family: depth textures that shaders
 /// read are made typeless on the host, which only allows views of
 /// typeless depth resources.
@@ -6199,6 +6217,11 @@ impl HostTexture {
         self.flags
     }
 
+    pub(crate) fn resident_view_bytes(&self) -> Option<u64> {
+        (self.bytes != 0 && self.flags & 7 == 0 && !self.mapped && self.aliased_rt.is_none() && self.tiled.is_none())
+            .then_some(self.bytes)
+    }
+
     #[cfg(test)]
     pub(crate) fn committed_fixture(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Self {
         Self::new(texture, state)
@@ -6380,14 +6403,6 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
-/// Observe a texture already created by the recording, without allocating one.
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn existing_host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
-    if this.is_null() { return None }
-    let made = resource(this).host.made.lock().unwrap_or_else(|e| e.into_inner());
-    made.as_ref().map(|(copy, _)| copy.clone())
-}
-
 /// A proven sparse selector is consumed by this draw. After releasing idle
 /// allocations, make one demand attempt even during the prefetch cooldown.
 /// Permanent refusals and continued pressure retain their distinct results.
@@ -6456,7 +6471,7 @@ fn host_texture(
 /// Temporary native UAV used for an exact byte texture atomic pass. Its
 /// size and states use the normal texture allocator and submission tracker.
 #[cfg(windows)]
-pub(crate) fn widened_byte_texture(original: &HostTexture) -> Option<std::sync::Arc<HostTexture>> {
+pub(crate) fn widened_byte_texture(list: &crate::host::HostList, original: &HostTexture) -> Option<std::sync::Arc<HostTexture>> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R32_UINT};
     // SAFETY: the source is retained for this query.
@@ -6467,6 +6482,9 @@ pub(crate) fn widened_byte_texture(original: &HostTexture) -> Option<std::sync::
     {
         return None;
     }
+    if let Some(texture) = list.take_byte_atomic_scratch([native.Width, u64::from(native.Height)]) {
+        return Some(texture);
+    }
     let desc = ResourceDesc {
         dimension: native.Dimension.0 as u32, alignment: 0,
         width: native.Width, height: native.Height, depth_or_array_size: 1, mip_levels: 1,
@@ -6474,7 +6492,9 @@ pub(crate) fn widened_byte_texture(original: &HostTexture) -> Option<std::sync::
         flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32,
     };
     let state = D3D12_RESOURCE_STATE_COMMON.0 as u32;
-    let texture = host_texture(&desc, state, std::ptr::null())?;
+    let (texture, _) = crate::host::retry_gpu_allocation("byte texture atomic backing OOM", || {
+        try_host_texture(&desc, state, std::ptr::null(), false, None, false)
+    }).inspect_err(crate::residency::allocation_error).ok().flatten()?;
     Some(std::sync::Arc::new(HostTexture::new(texture, state)))
 }
 
@@ -6866,6 +6886,33 @@ pub(crate) fn report_physical_htile(this: This) {
         private_backing = backing.as_ref().is_some_and(|read| read.target.private_shadow().is_some()),
         "physical HTile barrier profile refused"
     );
+    #[cfg(feature = "diagnostics")]
+    if let Some(host) = crate::host::made_host() {
+        host.report_depth_authorities(gpu_address(this), backing.as_ref(), made_copy(this).as_ref());
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn depth_ledger_address() -> Option<u64> {
+    static ADDRESS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ADDRESS.get_or_init(|| {
+        let value = std::env::var("XORCIST_DEPTH_LEDGER_ADDRESS").ok()?;
+        u64::from_str_radix(value.trim_start_matches("0x"), 16).ok()
+    })
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn depth_ledger_watched(address: u64, bytes: u64) -> bool {
+    depth_ledger_address().is_some_and(|watch| address <= watch && watch - address < bytes)
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn trace_depth_view(this: This, handle: u64, kind: &str) {
+    if depth_ledger_address().is_none() || !is_resource(this) { return }
+    let Backing::MappedTexture { address: Some(address), physical_htile: true, .. } = resource(this).backing else { return };
+    if depth_ledger_watched(address, 1) {
+        tracing::info!(target: "xorcist_gpu::depth_ledger", address, ?this, handle, kind, "depth view recorded");
+    }
 }
 
 #[cfg(windows)]
@@ -7164,6 +7211,25 @@ pub(crate) fn at_title_address(this: This) -> bool {
 }
 
 #[cfg(windows)]
+pub(crate) fn owns_committed_backing(this: This) -> bool {
+    !this.is_null() && matches!(resource(this).backing, Backing::Committed(_))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn texture_guest_backing(this: This) -> (&'static str, u32, u32, u64) {
+    let resource = resource(this);
+    let (kind, offset) = match resource.backing {
+        Backing::Committed(_) => ("committed", 0),
+        Backing::PrivateDepth => ("private depth", 0),
+        Backing::Placed { offset, .. } => ("heap placement", offset),
+        Backing::Address(_) => ("guest address", 0),
+        Backing::GpuVa(_) => ("GPU VA", 0),
+        Backing::MappedTexture { .. } => ("mapped texture", 0),
+    };
+    (kind, resource.heap.kind, resource.heap_flags, offset)
+}
+
+#[cfg(windows)]
 pub(crate) fn title_texture_placement(this: This) -> Option<(u64, u64)> {
     if this.is_null() { return None }
     let resource = resource(this);
@@ -7191,28 +7257,78 @@ pub(crate) fn sparse_texture_srv_extent(this: This, words: &[u32; 10]) -> Option
     Some((u64::try_from(address).ok()?.checked_add(start)?, bytes))
 }
 
-/// A GPU-produced UINT texture whose Gen9 placement contains only samples.
-/// XG_XS confirms the six-level 256B_D surface on both Series consoles.
 #[cfg(windows)]
-pub(crate) fn sparse_placed_uint_uav_extent(this: This) -> Option<(u64, u64)> {
-    let d = &resource(this).desc;
-    const DENY_COMPRESSION_DATA: u32 = 0x0030_0000;
-    const ALLOW_UNORDERED_ACCESS: u32 = 4;
-    const SWIZZLE_256B_D: u32 = 0x102;
-    const R16_UINT: u32 = 57;
+fn placed_colour_sample_bytes(d: &ResourceDesc) -> Option<u64> {
+    // XG_XS 261000 resolves default-layout uncompressed colour targets to
+    // 64KB_R_X on both consoles, with or without ALLOW_UNORDERED_ACCESS.
+    let default_rtv = d.layout == 0 && matches!(d.flags, 0x0030_0001 | 0x0030_0005);
+    let explicit_uav = d.flags == 0x0030_0004 && d.layout == 0x102;
     if d.dimension != 3 || d.depth_or_array_size != 1 || d.sample_count != 1 || d.sample_quality != 0
-        || d.format != R16_UINT || d.layout != SWIZZLE_256B_D || d.flags != DENY_COMPRESSION_DATA | ALLOW_UNORDERED_ACCESS
+        || !(default_rtv || explicit_uav)
+        || !texture::format(d.format).is_some_and(|format| format.block == 1 && !format.stencil)
     {
         return None;
     }
-    title_texture_placement(this)
+    let layout = texture_layout(d)?;
+    let [plane] = layout.planes.as_slice() else { return None };
+    if layout.htile.is_some() || layout.dcc.is_some() || plane.offset != 0 || plane.stencil {
+        return None;
+    }
+    Some(layout_footprint(d, &layout)?.size)
+}
+
+/// A guarded read of an original colour target retains the full placement.
+/// The verified Gen9 single-slice colour RTV layouts and uncompressed
+/// 256B_D UAV layout use the same ownership proof for every mip.
+#[cfg(windows)]
+pub(crate) fn sparse_colour_target_srv_extent(this: This, words: &[u32; 10], copy: &HostTexture) -> Option<(u64, u64)> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    let resource = resource(this);
+    let desc = &resource.desc;
+    let sample_only = desc.layout == 0 && desc.flags == 0x0030_0005;
+    let flat = words[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && words[6] == 0
+        && f32::from_bits(words[7]) == 0.0;
+    let single_slice_uav = desc.flags == 0x0030_0004
+        && words[1] == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32
+        && words[6..9] == [0, 1, 0] && f32::from_bits(words[9]) == 0.0;
+    let mips = mip_count(desc).checked_sub(words[4])?;
+    if words[0] != desc.format || !(flat || single_slice_uav)
+        || mips == 0 || words[5] == 0 || words[5] != u32::MAX && words[5] > mips
+    {
+        return None;
+    }
+    match &resource.backing {
+        Backing::Committed(memory) if resource.committed_swap_resource()
+            && desc.format == DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32
+            && (placed_colour_uav_layout(desc) || sample_only && single_texture2d_subresource(desc)) =>
+        {
+            let layout = texture_layout(desc)?;
+            if layout.dcc.is_some() == sample_only { return None }
+            let size = layout_footprint(desc, &layout)?.size;
+            (size <= memory.layout.size() as u64).then(|| (memory.address(), size))
+        }
+        Backing::Address(address) => {
+            let bytes = placed_colour_sample_bytes(desc)?;
+            // SAFETY: the retained original Windows texture is live.
+            let native = unsafe { copy.texture.GetDesc() };
+            if native.Format.0 as u32 != desc.format
+                || family(desc.format) == desc.format && family(desc.format + 1) == desc.format
+                || u32::from(native.MipLevels) != mip_count(desc) || copy.base != 0 || copy.tiled.is_some()
+            {
+                return None;
+            }
+            Some((*address as u64, bytes))
+        }
+        _ => None,
+    }
 }
 
 /// Gen9 depth textures with compression and HTile disabled own only sample
 /// storage. A matching SRV reads the ordinary native DSV backing,
 /// including writes published by the single-plane depth twin.
 #[cfg(windows)]
-pub(crate) fn sparse_placed_depth_extent(this: This, words: &[u32; 10]) -> Option<(u64, u64)> {
+pub(crate) fn sparse_placed_depth_extent(this: This, words: &[u32; 10], flat: bool) -> Option<(u64, u64)> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
     };
@@ -7222,6 +7338,10 @@ pub(crate) fn sparse_placed_depth_extent(this: This, words: &[u32; 10]) -> Optio
     let mips = mip_count(d);
     let view_matches = match words[1] {
         dim if dim == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 => d.depth_or_array_size == 1 && words[6] == 0,
+        // A Windows Texture2D SRV of an array addresses only slice zero.
+        // Preserve the guest view's range when lowering its dimension.
+        dim if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 && flat =>
+            d.depth_or_array_size != 0 && words[6..9] == [0, 1, 0],
         dim if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 =>
             words[7] != 0 && words[6].checked_add(words[7])? <= u32::from(d.depth_or_array_size) && words[8] == 0,
         _ => false,
@@ -7238,24 +7358,25 @@ pub(crate) fn sparse_placed_depth_extent(this: This, words: &[u32; 10]) -> Optio
 
 #[cfg(all(windows, test))]
 #[test]
-fn sparse_uint_uav_retains_the_complete_gen9_mip_chain() {
-    let bytes = 174_848;
-    let memory = vec![0u8; bytes + 256];
-    let address = (memory.as_ptr() as u64).next_multiple_of(256);
+fn sparse_colour_target_retains_the_complete_gen9_sample_range() {
     let desc = ResourceDesc {
         dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array_size: 1,
         mip_levels: 6, format: 57, sample_count: 1, sample_quality: 0, layout: 0x102, flags: 0x0030_0004,
     };
-    let extent = |desc| {
-        let mut guest = std::ptr::null();
-        assert_eq!(create_at_address(std::ptr::null(), address, &desc, 0, std::ptr::null(),
-            &PAGEABLE_IIDS[0], &mut guest), S_OK);
-        let resource = Held(guest);
-        sparse_placed_uint_uav_extent(resource.get())
-    };
-    assert_eq!(extent(desc), Some((address, bytes as u64)));
-    assert_eq!(extent(ResourceDesc { flags: 4, ..desc }), None);
-    assert_eq!(extent(ResourceDesc { format: 54, ..desc }), None);
+    assert_eq!(placed_colour_sample_bytes(&desc), Some(174_848));
+    assert_eq!(placed_colour_sample_bytes(&ResourceDesc { flags: 4, ..desc }), None);
+    let unorm = ResourceDesc { width: 32, mip_levels: 1, format: 61, ..desc };
+    assert_eq!(placed_colour_sample_bytes(&unorm), Some(8192));
+    let float = ResourceDesc { width: 1280, height: 720, format: 41, ..unorm };
+    assert_eq!(placed_colour_sample_bytes(&float), Some(3_686_400));
+    let packed = ResourceDesc { width: 640, height: 360, mip_levels: 5, format: 26, ..desc };
+    assert_eq!(placed_colour_sample_bytes(&packed), Some(1_237_760));
+    assert_eq!(placed_colour_sample_bytes(&ResourceDesc { flags: 0xc00005, layout: 0, ..packed }), None);
+    assert_eq!(placed_colour_sample_bytes(&ResourceDesc { depth_or_array_size: 2, ..packed }), None);
+    let fp16 = ResourceDesc { mip_levels: 1, format: 10, layout: 0, flags: 0x0030_0001, ..desc };
+    assert_eq!(placed_colour_sample_bytes(&fp16), Some(524_288));
+    let mipped = ResourceDesc { width: 300, height: 200, mip_levels: 3, flags: 0x0030_0005, ..fp16 };
+    assert_eq!(placed_colour_sample_bytes(&mipped), Some(1_114_112));
 }
 
 #[cfg(all(windows, test))]
@@ -7268,24 +7389,30 @@ fn sparse_depth_srv_requires_a_matching_view_of_samples_without_metadata() {
         dimension: 3, alignment: 0, width: 512, height: 512, depth_or_array_size: 6,
         mip_levels: 1, format: 53, sample_count: 1, sample_quality: 0, layout: 0, flags: 0x8030_0006,
     };
-    let extent = |desc, view: [u32; 10]| {
+    let extent = |desc, view: [u32; 10], flat| {
         let mut guest = std::ptr::null();
         assert_eq!(create_at_address(std::ptr::null(), address, &desc, 0, std::ptr::null(),
             &PAGEABLE_IIDS[0], &mut guest), S_OK);
         let resource = Held(guest);
-        sparse_placed_depth_extent(resource.get(), &view)
+        sparse_placed_depth_extent(resource.get(), &view, flat)
     };
     let mut view = [56, 5, 5768, 0, 0, 1, 0, 6, 0, 0];
-    assert_eq!(extent(desc, view), Some((address, bytes as u64)));
-    assert_eq!(extent(ResourceDesc { flags: 0x8030_0002, ..desc }, view), None);
+    assert_eq!(extent(desc, view, false), Some((address, bytes as u64)));
+    assert_eq!(extent(desc, view, true), None);
+    assert_eq!(extent(ResourceDesc { flags: 0x8030_0002, ..desc }, view, false), None);
     view[6] = 1;
-    assert_eq!(extent(desc, view), None);
+    assert_eq!(extent(desc, view, false), None);
     view[7] = 5;
-    assert_eq!(extent(desc, view), Some((address, bytes as u64)));
+    assert_eq!(extent(desc, view, false), Some((address, bytes as u64)));
+    let three = ResourceDesc { width: 256, height: 256, depth_or_array_size: 3, ..desc };
+    view[7] = 1;
+    assert_eq!(extent(three, view, true), None);
+    view[6] = 0;
+    assert_eq!(extent(three, view, true), Some((address, 393_216)));
     view = [56, 4, 5768, 0, 0, 1, 0, 0, 0, 0];
-    assert_eq!(extent(desc, view), None);
+    assert_eq!(extent(desc, view, true), None);
     let flat = ResourceDesc { width: 768, height: 768, depth_or_array_size: 1, ..desc };
-    assert_eq!(extent(flat, view), Some((address, 1_179_648)));
+    assert_eq!(extent(flat, view, true), Some((address, 1_179_648)));
 }
 
 #[cfg(windows)]
@@ -7331,12 +7458,42 @@ pub(crate) fn checked_texture_alias_extent(this: This) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub(crate) fn checked_placed_texture_alias_bytes(desc: &[u32; 14]) -> Option<u64> {
+pub(crate) fn checked_placed_texture_alias_extent(unordered: bool, desc: &[u32; 14], words: &[u32; 16]) -> Option<(u64, u64)> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2D};
     // SAFETY: the words are a descriptor with the ResourceDesc layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let layout = texture_layout(&d)?;
     if d.flags & texture::ALLOW_DCC != 0 && layout.dcc.is_none() { return None }
-    Some(layout_footprint(&d, &layout)?.size)
+    let address = u64::from(words[10]) | u64::from(words[11]) << 32;
+    // Gen9 XG_XS places the largest mip last for this single-plane layout.
+    // A placed read-only view only accesses the retained mip blocks and can
+    // share its reservation with another resource outside that span.
+    if !unordered && words[0] == d.format && words[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32
+        && words[6] == 0 && f32::from_bits(words[7]) == 0.0 && d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+        && d.depth_or_array_size == 1 && d.sample_count == 1 && d.flags & (7 | texture::ALLOW_DCC) == 0
+        && let [plane] = layout.planes.as_slice()
+    {
+        let (offset, bytes) = texture2d_srv_span(&plane.layout, words[4], words[5])?;
+        return Some((address.checked_add(plane.offset)?.checked_add(offset)?, bytes));
+    }
+    Some((address, layout_footprint(&d, &layout)?.size))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn raw_placed_bc1_srv_isolated_by_visible_mips() {
+    let desc = [3, 0, 0, 0, 512, 0, 256, 0x7_0001, 71, 1, 0, 0x105, 0x30_0000, 0];
+    let mut view = [71, 4, 5768, 0, 1, 6, 0, 0, 0, 0, 0x4000, 8, 0, 0, 0, 3];
+    let base = 0x8_0000_4000;
+    assert_eq!(checked_placed_texture_alias_extent(false, &desc, &view), Some((base, 24_576)));
+    view[4] = 0;
+    view[5] = 1;
+    assert_eq!(checked_placed_texture_alias_extent(false, &desc, &view), Some((base + 24_576, 65_536)));
+    view[5] = 8;
+    assert_eq!(checked_placed_texture_alias_extent(false, &desc, &view), None);
+    view[5] = u32::MAX;
+    assert_eq!(checked_placed_texture_alias_extent(false, &desc, &view), Some((base, 90_112)));
+    assert_eq!(checked_placed_texture_alias_extent(true, &desc, &view), Some((base, 90_112)));
 }
 
 /// Extent to protect when a typed UAV reuses an ordinary native texture.
@@ -7464,6 +7621,16 @@ pub(crate) fn private_depth(this: This) -> bool {
     !this.is_null() && matches!(resource(this).backing, Backing::PrivateDepth)
 }
 
+/// A D16 texture whose guest object exposes no backing address or physical
+/// mapping. Its DSV and logical SRV can share the original Windows texture.
+#[cfg(windows)]
+pub(crate) fn private_logical_d16(this: This) -> bool {
+    if !private_depth(this) { return false }
+    let desc = &resource(this).desc;
+    desc.dimension == 3 && desc.format == 53 && desc.flags == 2
+        && desc.sample_count == 1 && desc.sample_quality == 0
+}
+
 /// None for a depth layout whose metadata allocation has not been modeled.
 fn guest_htile(desc: &ResourceDesc) -> Option<bool> {
     const DEPTH: u32 = 2;
@@ -7505,7 +7672,7 @@ fn pagemap_host(r: &Resource, alive: bool) {
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
 fn hand_out_resource(
-    desc: ResourceDesc,
+    mut desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
@@ -7516,6 +7683,12 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
+    // Gen9 DevPC and Windows GetDesc return the resolved mip count for
+    // textures created with MipLevels=0. Subresource addressing needs that
+    // same count to locate each array slice and plane in the host copy.
+    if desc.dimension != BUFFER && desc.mip_levels == 0 {
+        desc.mip_levels = mip_count(&desc) as u16;
+    }
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,
@@ -7594,6 +7767,13 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        if let Backing::MappedTexture { address: Some(address), physical_htile: true, .. } = self.backing
+            && depth_ledger_watched(address, 1)
+        {
+            let object = std::ptr::from_ref(self);
+            tracing::info!(target: "xorcist_gpu::depth_ledger", address, ?object, "released guest depth placement");
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
@@ -8222,7 +8402,16 @@ fn create_mapped_texture_placement(
     }
     let planes = texture.planes.into_iter().map(|plane|
         MappedTexturePlane::new(plane.layout, target.clone(), offset + plane.offset)).collect();
-    hand_out_resource(desc, DEFAULT, 0, Backing::MappedTexture { planes, address: Some(address), physical_htile }, COMMON, clear, iid, out)
+    let result = hand_out_resource(desc, DEFAULT, 0, Backing::MappedTexture { planes, address: Some(address), physical_htile }, COMMON, clear, iid, out);
+    #[cfg(feature = "diagnostics")]
+    if result == S_OK && physical_htile && depth_ledger_watched(address, footprint.size) {
+        // SAFETY: the successful call supplied a live result to this output slot.
+        let object = unsafe { out.read() };
+        let (_, generation) = crate::gpu_va::private_xmem_snapshot(address, footprint.size);
+        tracing::info!(target: "xorcist_gpu::depth_ledger", address, ?object, ?desc, layout, ?generation,
+            "created guest depth placement");
+    }
+    result
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -9481,6 +9670,39 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    #[test]
+    fn implicit_mip_chain_is_used_for_texture_subresources() {
+        let null = std::ptr::null();
+        for (desc, levels) in [
+            (ResourceDesc { dimension: 2, depth_or_array_size: 64, ..texture(16, 1, 28, 0) }, 5),
+            (ResourceDesc { depth_or_array_size: 3, ..texture(32, 24, 28, 0) }, 6),
+            (ResourceDesc { dimension: TEXTURE_3D, depth_or_array_size: 32, ..texture(8, 4, 28, 0) }, 6),
+            (texture(512, 256, 98, 0), 10),
+        ] {
+            let mut handle = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut handle), S_OK);
+            let mut returned = desc;
+            resource_desc(handle, &mut returned);
+            assert_eq!(returned.mip_levels, levels);
+            if desc.dimension == 3 && desc.depth_or_array_size > 1 {
+                let heap = heap(footprint(&desc).unwrap().size);
+                let mut placed = null;
+                assert_eq!(create_placed(null, heap, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut placed), S_OK);
+                resource_desc(placed, &mut returned);
+                assert_eq!(returned.mip_levels, levels);
+                #[cfg(windows)]
+                if crate::host::host().is_some() {
+                    let last = u32::from(levels) * u32::from(desc.depth_or_array_size) - 1;
+                    assert_eq!(host_target(placed, last).map(|(_, sub)| sub), Some(last));
+                    assert!(host_target(placed, last + 1).is_none());
+                }
+                assert_eq!(resource_release(placed), 0);
+                slot::<Release>(heap, 0x10)(heap);
+            }
+            assert_eq!(resource_release(handle), 0);
         }
     }
 

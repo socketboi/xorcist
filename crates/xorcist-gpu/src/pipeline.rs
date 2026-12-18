@@ -163,11 +163,23 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+#[cfg(windows)]
+type BindlessReadProof = OnceLock<Option<Arc<xorcist_shader::emit::bindless::HeapPlan>>>;
+
+#[cfg(windows)]
+struct RasterLink {
+    // Keep the address used as the producer key live for the cache lifetime.
+    _producer: Arc<Shader>,
+    proof: Arc<BindlessReadProof>,
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: xorcist_shader::emit::HostShader,
-    pub(crate) bindless_reads: OnceLock<Option<Vec<xorcist_shader::emit::bindless::HeapRead>>>,
+    pub(crate) bindless_reads: BindlessReadProof,
+    raster_bounds: OnceLock<Option<Vec<xorcist_shader::emit::bindless::OutputBound>>>,
+    raster_links: Mutex<HashMap<usize, RasterLink>>,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -187,30 +199,33 @@ pub(crate) struct Translated {
     pub(crate) picks: std::sync::atomic::AtomicU8,
 }
 
-/// GPU-bound bindless selector proof applies to native Direct recording.
-/// Thin deliberately retains its less invasive CPU-only readback path.
 #[cfg(windows)]
-pub(crate) fn gpu_bounds_enabled() -> bool {
-    gpu_bounds_enabled_for(!crate::list::thin::on())
-}
-
-#[cfg(windows)]
-fn gpu_bounds_enabled_for(direct: bool) -> bool {
-    direct
+impl Translated {
+    fn raster_link(&self, producer: &Arc<Shader>) -> Arc<BindlessReadProof> {
+        let mut links = self.raster_links.lock().unwrap_or_else(|e| e.into_inner());
+        links.entry(Arc::as_ptr(producer) as usize).or_insert_with(|| RasterLink {
+            _producer: Arc::clone(producer),
+            proof: Arc::default(),
+        }).proof.clone()
+    }
 }
 
 #[cfg(windows)]
 impl Shader {
-    pub(crate) fn bindless_reads<'a>(&self, translated: &'a Translated) -> Option<&'a [xorcist_shader::emit::bindless::HeapRead]> {
+    pub(crate) fn bindless_plan<'a>(&self, translated: &'a Translated) -> Option<&'a Arc<xorcist_shader::emit::bindless::HeapPlan>> {
         translated.bindless_reads.get_or_init(|| {
+            let _span = crate::timeline::span("bindless.prove-shader");
             use xorcist_shader::emit;
-            let gpu_bounds = gpu_bounds_enabled();
-            let prove = || emit::bindless::prove_with_bounds(&self.container, &translated.host, gpu_bounds);
-            if gpu_bounds {
-                self.with_emitted_context(prove)
-            } else {
-                prove()
-            }
+            self.with_emitted_context(|| emit::bindless::prove_with_bounds(&self.container, &translated.host, true))
+                .map(|reads| Arc::new(emit::bindless::HeapPlan::new(reads)))
+        }).as_ref()
+    }
+
+    fn raster_bounds<'a>(&self, translated: &'a Translated) -> Option<&'a [xorcist_shader::emit::bindless::OutputBound]> {
+        translated.raster_bounds.get_or_init(|| {
+            let _span = crate::timeline::span("bindless.prove-raster-producer");
+            self.with_emitted_context(||
+                xorcist_shader::emit::bindless::raster_output_bounds(&self.container, &translated.host))
         }).as_deref()
     }
 
@@ -367,6 +382,8 @@ fn translate(container: &[u8], masked: bool) -> anyhow::Result<Translated> {
         && xorcist_shader::emit::mesh_requires_link(&host.dxil)?;
     Ok(Translated {
         bindless_reads: OnceLock::new(),
+        raster_bounds: OnceLock::new(),
+        raster_links: Mutex::default(),
         mesh_requires_link,
         host,
         threads,
@@ -698,6 +715,8 @@ fn compute_stage_fixture(mut pso: host::HostPipeline, dxil: Vec<u8>,
         mirror: None,
         translated: OnceLock::from(Some(Translated {
             bindless_reads: OnceLock::new(),
+            raster_bounds: OnceLock::new(),
+            raster_links: Mutex::default(),
             host: xorcist_shader::emit::HostShader {
                 stage: xorcist_shader::HwStage::Cs, dxil, user_data, samplers: Vec::new(),
                 static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::from_iter(root_uav.then_some(0)),
@@ -883,6 +902,8 @@ pub(crate) fn pixel_probe_pipeline(this: This, request: &crate::pixel_probe::Req
         mirror: None, masked: false, masked_twin: OnceLock::new(),
         translated: OnceLock::from(Some(Translated {
             bindless_reads: OnceLock::new(),
+            raster_bounds: OnceLock::new(),
+            raster_links: Mutex::default(),
             host: translated, mesh_requires_link: false, tables, used, threads: None, stores: false,
             stores_by_address: false, writes: false, picks: Default::default(),
         })),
@@ -911,7 +932,9 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
             let mut shaders = p.shaders.clone();
             shaders[ps] = shaders[ps].masked();
             let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
+            let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
+            known::note(host.key(), &shaders, host.graphics.as_deref());
+            Some(host)
         })
         .as_ref()?;
     make::ready_variant(masked)
@@ -1666,13 +1689,6 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    #[test]
-    fn direct_recording_enables_gpu_bindless_bounds_without_a_console_profile_gate() {
-        assert!(super::gpu_bounds_enabled_for(true));
-        assert!(!super::gpu_bounds_enabled_for(false));
-    }
-
     #[cfg(windows)]
     #[test]
     fn native_traversal_failure_is_not_dropped() {

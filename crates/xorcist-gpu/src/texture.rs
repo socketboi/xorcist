@@ -2110,7 +2110,7 @@ pub(crate) fn upload_from_view(list: &HostList, resource: This, first: u32, requ
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
-        list.defer_host(move || {
+        list.defer_texture_upload_accounting(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
         });
@@ -2133,7 +2133,7 @@ pub(crate) fn upload_from_view(list: &HostList, resource: This, first: u32, requ
         // Once per submission however many of its lists sample the texture.
         list.defer_texture(staging);
         // Then what the list's copy puts in the host copy is known.
-        list.defer_host(move || noted.note_held());
+        list.defer_texture_upload_accounting(move || noted.note_held());
         return;
     };
     list.defer_texture(staging.clone());
@@ -2486,23 +2486,38 @@ fn guard_upload(list: &HostList, resource: This) -> bool {
     if !upload_guard() {
         return false;
     }
-    let Some(p) = predicates() else { return false };
     let r = resource as usize;
-    let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
-    let value = p.at + slot as usize * 8;
-    // SAFETY: a slot of the mapped buffer; the GPU reads it only when the
-    // list runs, after its submission.
-    unsafe { (value as *mut u64).write_volatile(0) };
-    // SAFETY: an open list and a live upload buffer (GENERIC_READ holds
-    // PREDICATION).
-    unsafe { list.list.SetPredication(&p.buffer, slot * 8, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
-    list.defer_host(move || {
-        if write_submitted(r) {
-            // SAFETY: as above; the list is being submitted, not run yet.
-            unsafe { (value as *mut u64).write_volatile(1) };
+    let shared_fence = crate::asked_for!("XORCIST_BINDLESS_BATCH_PREFIX");
+    let (buffer, offset, value) = if shared_fence {
+        let (buffer, offset, value) = list.scratch_at(8).unwrap_or_else(||
+            crate::host::fail(format_args!("could not retain texture upload predicate")));
+        (buffer, offset, value as usize)
+    } else {
+        let Some(p) = predicates() else { return false };
+        let slot = NEXT.fetch_add(1, Relaxed) % PREDICATE_SLOTS;
+        (p.buffer.clone(), slot * 8, p.at + slot as usize * 8)
+    };
+    // SAFETY: the aligned mapped range remains live for the list. GENERIC_READ includes PREDICATION.
+    unsafe {
+        (value as *mut u64).write_volatile(0);
+        list.list.SetPredication(&buffer, offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    }
+    let prepare = move || {
+        let obsolete = write_submitted(r);
+        if shared_fence || obsolete {
+            // SAFETY: a shared-fence preparation exclusively owns its recording's predicate.
+            // The ordinary path writes its established slot before issuing the list.
+            unsafe { (value as *mut u64).write_volatile(u64::from(obsolete)) };
+        }
+        if obsolete {
             over_write(r, true);
         }
-    });
+    };
+    if shared_fence {
+        list.defer_texture_upload_accounting(prepare);
+    } else {
+        list.defer_host(prepare);
+    }
     true
 }
 
@@ -4987,6 +5002,48 @@ mod spare_linear_tests {
 #[cfg(test)]
 mod host_written_lifecycle_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires D3D12 and XORCIST_BINDLESS_BATCH_PREFIX=1 in its own process"]
+    fn paired_upload_predicates_stay_private_on_reexecution() -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        ensure!(crate::asked_for!("XORCIST_BINDLESS_BATCH_PREFIX"));
+        let host = host().context("D3D12 device")?;
+        let _ = host.log_messages();
+        let (upload, cpu) = host.upload_buffer_own(12).context("copy source")?;
+        // SAFETY: this test owns the mapped array until both submissions retire.
+        unsafe { cpu.cast::<[u32; 3]>().write([0, 17, 93]) };
+        let readback = host.read_back_buffer(8).context("copy result")?;
+        let resources = [0x10010, 0x10020];
+        let lists = [host.new_list()?, host.new_list()?];
+        for (index, list) in lists.iter().enumerate() {
+            let dst = index as u64 * 4;
+            // SAFETY: each list clears its own readback word before applying its retained predicate.
+            unsafe { list.list.CopyBufferRegion(&readback, dst, &upload, 0, 4) };
+            assert!(guard_upload(list, resources[index] as This));
+            // SAFETY: each 4-byte copy uses the same live upload and disjoint destination words.
+            unsafe {
+                list.list.CopyBufferRegion(&readback, dst, &upload, dst + 4, 4);
+                list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            }
+            list.close();
+        }
+        for (obsolete, expected) in [(0, [0, 93]), (1, [17, 0])] {
+            let _ = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner())
+                .replace(std::collections::HashSet::from([resources[obsolete]]));
+            host.execute(&[&lists[0], &lists[1]]);
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: the fence retired both lists before the CPU reads the two result words.
+            unsafe {
+                readback.Map(0, None, Some(&mut raw))?;
+                assert_eq!(raw.cast::<[u32; 2]>().read_unaligned(), expected);
+                readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+        }
+        let _ = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        ensure!(host.log_messages().is_none(), "D3D12 upload predicate validation");
+        Ok(())
+    }
 
     fn desc_words(width: u32, height: u32, mips: u32, format: u32) -> [u32; 14] {
         let mut w = [0u32; 14];

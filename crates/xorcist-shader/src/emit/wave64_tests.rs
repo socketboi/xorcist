@@ -3809,6 +3809,7 @@ fn adaptive_wave_selection_distinguishes_lane_local_compute_from_first_lane() {
 #[test]
 fn adaptive_first_lane_needs_no_wave_when_its_source_is_uniform() {
     use super::wave_cfg::{self, Execution};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1};
 
     let container = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
     let mut cases = Vec::new();
@@ -3830,8 +3831,20 @@ fn adaptive_first_lane_needs_no_wave_when_its_source_is_uniform() {
     }
 
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else { return };
+    let Ok(host) = Host::for_pipeline_check() else { return };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the OPTIONS1 query writes to the corresponding live output structure.
+    let wave_range = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut options).cast(), size_of_val(&options) as u32,
+        )
+    };
+    let supports_pair = wave_range.is_ok() && options.WaveOps.as_bool()
+        && (options.WaveLaneCountMin..=options.WaveLaneCountMax).contains(&32);
     for (shader, uniform) in cases {
+        if !uniform && !supports_pair {
+            continue;
+        }
         let (root, pipeline) = host.compute_pipeline(&shader).expect("first-lane pipeline");
         for value in [19u32, u32::MAX - 2] {
             let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
@@ -3845,6 +3858,7 @@ fn adaptive_first_lane_needs_no_wave_when_its_source_is_uniform() {
             let expected = if uniform { value.wrapping_add(1) } else { 1 };
             assert_eq!(rows[0], vec![expected; 64], "uniform={uniform} constant={value}");
         }
+        eprintln!("first-lane readback matched all 64 lanes for both constants (uniform: {uniform})");
     }
 }
 
@@ -4354,6 +4368,35 @@ fn check_sdk_dispatch(host: &Host, shader: &HostShader, groups: [u32; 3], expect
     }).unwrap_or_else(|error| panic!("{name}: {error}"));
     assert_eq!(rows[0], expected, "{name}");
     eprintln!("{name}: verified {} lanes", expected.len());
+}
+
+#[test]
+#[ignore = "requires the archived Compute in XORCIST_PAIRED_COMPUTE_FIXTURE and a Wave32 adapter"]
+fn production_wave32_loads_the_proved_paired_compute_pipeline() {
+    let path = std::env::var_os("XORCIST_PAIRED_COMPUTE_FIXTURE").expect("captured Compute container");
+    let bytes = std::fs::read(path).expect("captured shader bytes");
+    let id = blake3::hash(&bytes).to_hex();
+    let container = crate::Container::parse(&bytes).expect("guest container");
+    let part = container.part(crate::FourCC::DXIL).or(container.part(crate::FourCC::ACCC)).expect("native part");
+    let programs = crate::native_programs(part.data).expect("native programs");
+    let native = programs.iter().find(|p| p.stage == HwStage::Cs).expect("Compute program");
+    let program = crate::spill::build(native).expect("guest IR");
+    let paired = super::wave_cfg::emit(&container, native, &program, super::wave_cfg::Mode::PairedSelective)
+        .expect("exact paired lowering");
+    assert_eq!(paired.width, 32);
+    assert!(paired.dependencies.cross_half_exchanges > 0);
+
+    super::lower::TEST_HOST_WAVE.set(Some(32));
+    let translated = super::with_program(&id[..16], || super::translate(&bytes));
+    super::lower::TEST_HOST_WAVE.set(None);
+    let translated = translated.expect("production shader with the same program context as the worker");
+    assert_eq!(translated.dxil, paired.shader.dxil, "production must use the proved path");
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("hardware adapter");
+    let _ = host.compute_pipeline(&translated).expect("RTX Compute PSO");
+    eprintln!("{}: paired Wave32 PSO, {} cross-half exchanges, {} group votes",
+        &id[..16], paired.dependencies.cross_half_exchanges, paired.dependencies.group_votes);
 }
 
 fn check_sdk_peer_plans(host: &Host, path: &std::path::Path, groups: [u32; 3], wave64: bool) {
@@ -5298,8 +5341,13 @@ fn paired_callback_waterfall(live_scalar: bool) {
     let st = structure::structure(&program).expect("guest EXEC");
     let res = resource::track(&program, &native.layout, native.stage, Some(&st)).expect("fixture descriptors");
     assert_eq!(res.waterfall.loads.len(), 1, "fixture exercises descriptor projection");
-    let variants = [Mode::Native, Mode::PairedBaseline, Mode::PairedSelective]
-        .map(|mode| wave_cfg::emit(&container, &native, &program, mode).unwrap_or_else(|e| panic!("{mode:?}: {e}")));
+    let variants = [(Mode::Native, 64), (Mode::PairedBaseline, 32), (Mode::PairedSelective, 32)]
+        .map(|(mode, width)| {
+            let report = wave_cfg::emit(&container, &native, &program, mode)
+                .unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+            assert_eq!(report.width, width);
+            (mode, report)
+        });
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else { return };
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -5309,9 +5357,7 @@ fn paired_callback_waterfall(live_scalar: bool) {
             D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut options).cast(), size_of_val(&options) as u32,
         )
     };
-    if wave_range.is_err() || !options.WaveOps.as_bool()
-        || options.WaveLaneCountMin > 32 || options.WaveLaneCountMax < 64
-    {
+    if wave_range.is_err() || !options.WaveOps.as_bool() {
         return;
     }
     let expected: Vec<_> = (0..64).map(|lane| {
@@ -5323,20 +5369,24 @@ fn paired_callback_waterfall(live_scalar: bool) {
         };
         callback(49) + if live_scalar { 0 } else { callback(17) }
     }).collect();
-    for (mode, variant) in ["native", "paired baseline", "paired selective"].into_iter().zip(variants) {
+    for (mode, variant) in variants {
+        if !(options.WaveLaneCountMin..=options.WaveLaneCountMax).contains(&variant.width) {
+            continue;
+        }
         let shader = &variant.shader;
         let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
             if u.root == RootType::Constants && u.dword == 0 { constants[u.index as usize] = 49; }
         }
-        let (root, pipeline) = host.compute_pipeline(shader).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        let (root, pipeline) = host.compute_pipeline(shader).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
         let out = host.dispatch(&root, &pipeline, &Dispatch {
             roots: vec![(0, Root::Constants(constants))],
             views: &[View::RawUav(64), View::Buffer { data: &[11], stride: Stride::Raw },
                      View::Buffer { data: &[23], stride: Stride::Raw }],
             samplers: &[], groups: [1, 1, 1],
-        }).unwrap_or_else(|e| panic!("{mode}: {e}"));
-        assert_eq!(out[0], expected, "{mode}");
+        }).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert_eq!(out[0], expected, "{mode:?}");
+        eprintln!("{mode:?}: descriptor waterfall matched all 64 lanes (live scalar: {live_scalar})");
     }
 }
 

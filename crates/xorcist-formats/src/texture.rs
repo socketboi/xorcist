@@ -225,7 +225,7 @@ type XorBit = [u16; 3];
 /// The low 16 address bits of a block (4 KiB modes use 12).
 type XorPattern = [XorBit; 16];
 
-// 64 KiB Z-X multisample equations, independently verified against Gen9 reference tooling
+// 64 KiB Z-X multisample equations, independently verified against GDKX
 // 261000 XG_XS. The sample bits immediately follow the byte-in-element bits.
 // Rows per console are indexed by (element size, sample count) in configure_xor.
 const MULTISAMPLE_Z_X: [[XorPattern; 7]; 2] = [
@@ -1748,7 +1748,7 @@ pub struct HTile {
 impl HTile {
     /// Byte offset of the metadata word for a pixel and array slice.
     /// The Xbox Series S and X equations were measured independently
-    /// with plane zero of Gen9 reference tooling `GetTexelElementOffsetBytes`.
+    /// with plane zero of GDKX 261000 `GetTexelElementOffsetBytes`.
     pub fn word_offset(self, x: u32, y: u32, slice: u32) -> Option<u64> {
         let [width, height, slices] = self.extent;
         if x >= width || y >= height || slice >= slices {
@@ -2576,7 +2576,7 @@ mod tests {
             swizzle: Swizzle::SW_64KB_Z_X,
             ..RGBA8_TEXTURE
         };
-        // Gen9 reference tooling reports plane-relative offsets for these locations.
+        // GDKX 261000 reports plane-relative offsets for these locations.
         // A nonzero slice and a block boundary exercise the pipe XORs.
         for (pipes, depth, stencil) in [
             (PipeConfig::Pipes8Packers4, 0x524100, 0x194100),

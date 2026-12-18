@@ -646,6 +646,19 @@ pub(crate) fn init(now: Instant) -> Option<&'static Bench> {
                     "frame CSV: a row for every frame presented"
                 );
                 RUNNING.store(true, Ordering::Relaxed);
+                #[cfg(windows)]
+                if crate::asked_for!("XORCIST_BENCH_PROGRESS")
+                    && let Err(error) = std::thread::Builder::new().name("xorcist-bench-progress".into()).spawn(|| {
+                        loop {
+                            std::thread::sleep(Duration::from_secs(1));
+                            let frame = crate::frames_begun();
+                            let fence_wait_us = crate::host::bench_fence_wait_us();
+                            tracing::info!(frame, fence_wait_us, "frame CSV progress");
+                        }
+                    })
+                {
+                    tracing::warn!(%error, "cannot start frame CSV progress samples");
+                }
                 Some(bench)
             }
             Err(error) => {

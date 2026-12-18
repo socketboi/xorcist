@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{Error, Result};
 
 use super::{HostList, PlanePass, host, plane_views, transition};
+use super::native_access::{DepthAccess, HtileEvidence};
 
 mod msaa;
 pub(crate) use msaa::supported as mapped_msaa_supported;
@@ -411,7 +412,7 @@ impl HostList {
             let written = std::array::from_fn(|plane| {
                 (pass.writable & (1 << plane) != 0).then(|| pass.planes[plane].source.clone())
             });
-            self.note_physical_depth_producer(pass.texture, expanded.metadata, written);
+            self.note_depth_producer(pass.texture, expanded.metadata, written, HtileEvidence::Verified);
         }
         if bindings.is_some() {
             self.deferred().recording_native.draw_bindings = bindings;
@@ -438,8 +439,8 @@ impl HostList {
         }
         self.flush_mapped_depth();
         for (index, plane) in planes.iter().enumerate().filter(|(index, _)| selected & (1 << index) != 0) {
-            if !self.has_physical_depth_producer(&texture, &metadata, &plane.source, index == 1)
-                && !self.require_submitted_physical_depth(texture.clone(), metadata.clone(), plane.source.clone(), index == 1, false)
+            if !self.has_depth_producer(&texture, &metadata, &plane.source, index == 1, DepthAccess::PhysicalAttachment)
+                && !self.require_submitted_depth(texture.clone(), metadata.clone(), plane.source.clone(), index == 1, DepthAccess::PhysicalAttachment)
             {
                 return None;
             }
@@ -472,7 +473,7 @@ impl HostList {
             self.settle(&texture, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
             seed_mapped_dsv(self, host, std::slice::from_ref(plane), &texture.texture, 0, &(0..1), 1)?;
         }
-        self.note_physical_depth_producer(texture, metadata, [Some(plane.source.clone()), None]);
+        self.note_depth_producer(texture, metadata, [Some(plane.source.clone()), None], HtileEvidence::Unverified);
         Ok(())
     }
 
@@ -504,10 +505,10 @@ impl HostList {
             let Some(texture) = crate::resource::physical_d16_depth_copy(resource) else { return false };
             let source = &planes[0].source;
             self.flush_mapped_depth();
-            if self.has_physical_depth_producer(&texture, &metadata, source, false) {
+            if self.has_depth_producer(&texture, &metadata, source, false, DepthAccess::NativeSrv) {
                 self.defer_native_read(metadata);
                 self.defer_native_read(source.clone());
-            } else if !ordered || !self.require_submitted_physical_depth(texture.clone(), metadata, source.clone(), false, true) {
+            } else if !ordered || !self.require_submitted_depth(texture.clone(), metadata, source.clone(), false, DepthAccess::NativeSrv) {
                 return false;
             }
             self.settle(&texture, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32);
@@ -516,12 +517,12 @@ impl HostList {
         let Some(texture) = crate::resource::host_copy(resource) else { return false };
         let Some(plane) = planes.get(usize::from(stencil)) else { return false };
         self.flush_mapped_depth();
-        if !self.has_physical_depth_producer(&texture, &metadata, &plane.source, stencil) {
+        if !self.has_depth_producer(&texture, &metadata, &plane.source, stencil, DepthAccess::NativeSrv) {
             if !stencil || crate::resource::stencil_fast_clear_range(resource).is_none() {
-                return ordered && self.require_submitted_physical_depth(texture, metadata, plane.source.clone(), stencil, true);
+                return ordered && self.require_submitted_depth(texture, metadata, plane.source.clone(), stencil, DepthAccess::NativeSrv);
             }
             let Some(clear) = self.require_recorded_stencil_clear(&metadata, &plane.source) else {
-                return ordered && self.require_submitted_physical_depth(texture, metadata, plane.source.clone(), stencil, true);
+                return ordered && self.require_submitted_depth(texture, metadata, plane.source.clone(), stencil, DepthAccess::NativeSrv);
             };
             let Some(host) = host() else { return false };
             let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
@@ -562,8 +563,8 @@ impl HostList {
         let needs = [depth, stencil];
         for (index, needed) in needs.into_iter().enumerate() {
             if needed && !planes.get(index).is_some_and(|plane|
-                self.has_physical_depth_producer(&texture, &metadata, &plane.source, index == 1)
-                    || self.require_submitted_physical_depth(texture.clone(), metadata.clone(), plane.source.clone(), index == 1, false))
+                self.has_depth_producer(&texture, &metadata, &plane.source, index == 1, DepthAccess::PhysicalAttachment)
+                    || self.require_submitted_depth(texture.clone(), metadata.clone(), plane.source.clone(), index == 1, DepthAccess::PhysicalAttachment))
             {
                 return false;
             }

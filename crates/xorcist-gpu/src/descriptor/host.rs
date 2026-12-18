@@ -3086,10 +3086,15 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes per element and typed integer format bits of a buffer view, decoded
-/// in a single pass over the view descriptor, including the canonical null record.
+/// Buffer stride and numeric view metadata in the native slot's side table.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     if super::canonical_null_1d(view) { return (None, xorcist_shader::emit::VIEW_NULL_1D) }
+    if let Some(format) = texture_2d_uav_format(view)
+        && let Some(components) = typed_uav_components(format)
+    {
+        let components = u32::from(components) & 3;
+        return (None, typed_integer_format_bits(format.0 as u32) | (components << xorcist_shader::emit::VIEW_COMPONENT_SHIFT));
+    }
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
     };
@@ -3111,6 +3116,19 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         0
     };
     (Some(bytes), kind)
+}
+
+fn texture_2d_uav_format(view: &View) -> Option<DXGI_FORMAT> {
+    let format = match view {
+        View::Unordered(_, 0, Some(words)) if words[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 => words[0],
+        View::Placed(true, _, words) if words[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 => words[0],
+        View::Unordered(r, 0, None) if *r != 0 => return crate::resource::default_texture_2d_uav_format(*r as crate::object::This)
+            .map(|format| DXGI_FORMAT(format as i32)),
+        _ => return None,
+    };
+    let format = crate::resource::pc_format(format);
+    let format = crate::resource::SRGB.iter().find(|&&(srgb, _)| srgb == format).map_or(format, |&(_, linear)| linear);
+    Some(DXGI_FORMAT(crate::resource::target_format(format) as i32))
 }
 
 fn typed_integer_format_bits(format: u32) -> u32 {
@@ -3274,6 +3292,125 @@ pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
 }
 
 /// For `crate::book`: what our books say of a slot of the view heap.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod view_history {
+    use super::{View, view_at};
+    use std::{collections::VecDeque, sync::{Mutex, OnceLock}};
+
+    const HISTORY_LIMIT: usize = 4096;
+
+    #[derive(Debug)]
+    struct Event {
+        heap: u64,
+        index: u32,
+        handle: u64,
+        frame: u64,
+        seen_in_draw: bool,
+        previous: u64,
+        next: u64,
+        dimension: u32,
+        address: u64,
+    }
+
+    struct RawCreation {
+        handle: u64,
+        frame: u64,
+        descriptor: [u32; 16],
+        caller: String,
+        producer: String,
+    }
+
+    static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+    static RAW_CREATIONS: Mutex<VecDeque<RawCreation>> = Mutex::new(VecDeque::new());
+
+    struct BufferCreation {
+        handle: u64,
+        address: u64,
+        record: [u32; 3],
+        frame: u64,
+        caller: String,
+        producer: String,
+    }
+
+    static BUFFER_CREATIONS: Mutex<VecDeque<BufferCreation>> = Mutex::new(VecDeque::new());
+
+    #[inline(never)]
+    pub(crate) fn buffer_creation(handle: u64, address: u64, bytes: u64, record: [u32; 3]) {
+        static SIZES: OnceLock<Vec<u64>> = OnceLock::new();
+        let sizes = SIZES.get_or_init(|| std::env::var("XORCIST_TRACE_BUFFER_BYTES").ok().map_or_else(Vec::new, |s| {
+            s.split(',').filter_map(|size| size.parse().ok()).take(8).collect()
+        }));
+        if address == 0 || !sizes.contains(&bytes) { return }
+        let caller = crate::object::caller(2);
+        let producer = crate::object::caller(3);
+        let mut entries = BUFFER_CREATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() == HISTORY_LIMIT { entries.pop_front(); }
+        entries.push_back(BufferCreation { handle, address, record, frame: crate::queue::presented(), caller, producer });
+    }
+
+    pub(crate) fn report_buffer(sample: &str, handle: u64, address: u64) {
+        let Some(record) = super::super::record_at(handle) else { return };
+        let entries = BUFFER_CREATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.iter().rev().find(|entry| entry.record == record && entry.address == address) {
+            tracing::info!(%sample, handle = format_args!("{handle:#x}"), address = format_args!("{address:#x}"),
+                created_at = format_args!("{:#x}", entry.handle), ?record,
+                frame = entry.frame, caller = %entry.caller, producer = %entry.producer,
+                "created the captured title buffer view");
+        }
+    }
+
+    fn matches(resource: &[u32; 14], descriptor: &[u32; 16]) -> bool {
+        static SHAPE: OnceLock<Option<[u32; 3]>> = OnceLock::new();
+        let shape = SHAPE.get_or_init(|| {
+            let value = std::env::var("XORCIST_TRACE_VIEW_SHAPE").ok()?;
+            let (width, rest) = value.split_once(':')?;
+            let (height, format) = rest.split_once(':')?;
+            Some([width.parse().ok()?, height.parse().ok()?, format.parse().ok()?])
+        });
+        *shape == Some([resource[4], resource[6], descriptor[0]])
+    }
+
+    #[inline(never)]
+    pub(crate) fn raw_creation(handle: u64, resource: &[u32; 14], descriptor: &[u32; 16]) {
+        if !matches(resource, descriptor) { return }
+        let caller = crate::object::caller(2);
+        let producer = crate::object::caller(3);
+        let mut creations = RAW_CREATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if creations.len() == HISTORY_LIMIT { creations.pop_front(); }
+        creations.push_back(RawCreation { handle, frame: crate::queue::presented(), descriptor: *descriptor, caller, producer });
+    }
+
+    pub(super) fn observe(heap: u64, index: u32, handle: u64, previous: u64, next: u64, view: &View, seen_in_draw: bool) {
+        let View::Placed(false, resource, desc) = view else { return };
+        if !matches(resource, desc) { return }
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if events.len() == HISTORY_LIMIT { events.pop_front(); }
+        events.push_back(Event { heap, index, handle, frame: crate::queue::presented(),
+            seen_in_draw, previous, next, dimension: desc[1], address });
+    }
+
+    pub(crate) fn report(index: u32) {
+        let mut handles = [0; 16];
+        let events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (handle, event) in handles.iter_mut().zip(events.iter().filter(|event| event.index == index).rev()) {
+            *handle = event.handle;
+            let previous = view_at(event.previous as u32, (event.previous >> 32) as u32);
+            tracing::warn!(heap = event.heap, index, handle = format_args!("{:#x}", event.handle),
+                frame = event.frame, seen_in_draw = event.seen_in_draw, generation = format_args!("{:#x}", event.next),
+                dimension = event.dimension, address = format_args!("{:#x}", event.address), ?previous,
+                "matching view publication before sparse texture miss");
+        }
+        drop(events);
+        let creations = RAW_CREATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in creations.iter().filter(|entry| handles.contains(&entry.handle)).rev().take(16) {
+            tracing::warn!(handle = format_args!("{:#x}", entry.handle), frame = entry.frame,
+                caller = entry.caller.as_str(), producer = entry.producer.as_str(), raw_descriptor = ?entry.descriptor,
+                "CreatePlacedRawShaderResourceViewX before sparse texture miss");
+        }
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn slot_story(slot: u32) -> String {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3711,9 +3848,8 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: if !sampler && raw == 0 && !crate::list::thin::on()
-                && crate::console::current() == crate::console::Console::SeriesX
-            {
+            // Thin and Direct record into the same contiguous host table layout.
+            next: if !sampler && raw == 0 {
                 DynamicPool::best_fit(extra)
             } else {
                 DynamicPool::new(extra)
@@ -3982,7 +4118,10 @@ impl HostHeap {
             self.keep(slot, None);
         }
         let lease = std::sync::Arc::new(lease);
-        slots.insert(key, SparseTextureSlot { words, serial, lease: std::sync::Arc::downgrade(&lease) });
+        let previous = slots.insert(key, SparseTextureSlot { words, serial, lease: std::sync::Arc::downgrade(&lease) })
+            .and_then(|old| old.lease.upgrade()).and_then(|old| old.supersede().then(|| old.first()));
+        drop(slots);
+        if let Some(slot) = previous { crate::host::sparse_resident::invalidate_view(self.id, slot); }
         Some(lease)
     }
 
@@ -6659,6 +6798,10 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+        #[cfg(feature = "diagnostics")]
+        if let Some(offset) = gpu.checked_sub(buffer_gpu) {
+            crate::capture::pass::note_constant(self.id, index, buffer, offset, size);
+        }
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -6686,6 +6829,10 @@ impl HostHeap {
         self.twin_made(index, true);
         self.write_stride(index, 0);
         self.keep(index, Some(buffer.clone()));
+        #[cfg(feature = "diagnostics")]
+        if let Some(offset) = gpu.checked_sub(base) {
+            crate::capture::pass::note_constant(self.id, index, buffer, offset, size);
+        }
         true
     }
 
@@ -6911,6 +7058,8 @@ impl HostHeap {
         };
         let mut already_tabled = false;
         if shown != key {
+            #[cfg(feature = "diagnostics")]
+            view_history::observe(self.id, index, handle, shown, key, &view, for_draw);
             let frame = crate::frame::current();
             if tabled_read {
                 self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
@@ -7463,6 +7612,12 @@ pub(crate) fn matches_bindless_table_entry(view: &View, kind: xorcist_shader::em
             && buffer_format_support(desc.Format).Support2.contains(required);
     }
     if kind.is_texture_uav() {
+        if kind == HeapReadKind::FormattedTexture2DUavStore {
+            return texture_2d_uav_format(view).is_some_and(|format| {
+                typed_uav_components(format).is_some()
+                    && buffer_format_support(format).Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+            });
+        }
         let format = match kind {
             HeapReadKind::UintTexture2DUav => DXGI_FORMAT_R32_UINT,
             HeapReadKind::ByteOrTexture2DUav => {
@@ -7513,7 +7668,18 @@ pub(crate) fn structured_srv_for_raw_twin(view: &View) -> bool {
         && (4..=2048).contains(&buffer.StructureByteStride) && buffer.StructureByteStride.is_multiple_of(4)
 }
 
-/// Component count of the colour formats that can describe a typed buffer.
+/// Whether the structured SRV's exact bytes become a native raw view at this offset.
+pub(crate) fn structured_srv_has_exact_raw_window(view: &View, offset: u64, width: u64) -> bool {
+    let Some(desc) = buffer_srv_desc(view) else { return false };
+    // SAFETY: buffer_srv_desc checked the union discriminant.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    // Offset already includes the guest FirstElement, as in buffer_copy_at.
+    desc.Format == DXGI_FORMAT_UNKNOWN && buffer.Flags == D3D12_BUFFER_SRV_FLAG_NONE
+        && raw_window(offset, 0, buffer.NumElements, buffer.StructureByteStride).is_some_and(|(first, count)|
+            buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, width, false))
+}
+
+/// Component count of the colour formats that can describe typed UAVs.
 /// The separate device query still decides which formats support UAVs.
 fn typed_uav_components(format: DXGI_FORMAT) -> Option<u8> {
     match format.0 {
@@ -10266,6 +10432,23 @@ mod tests {
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+    }
+
+    #[test]
+    fn texture_uav_words_report_type_without_a_buffer_stride() {
+        use xorcist_shader::emit::{VIEW_COMPONENT_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS};
+        for (format, kind) in [
+            (DXGI_FORMAT_R32_UINT, VIEW_INTEGER | (1 << VIEW_COMPONENT_SHIFT)),
+            (DXGI_FORMAT_R16G16_SINT, VIEW_INTEGER | VIEW_SIGNED | (2 << VIEW_COMPONENT_SHIFT)),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 0),
+        ] {
+            let mut words = [0; 10];
+            words[0] = format.0 as u32;
+            words[1] = D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32;
+            let word = view_stride_word(&View::Unordered(0, 0, Some(words)));
+            assert_eq!(word, kind);
+            assert_eq!(word & VIEW_STRIDE_BITS, 0);
+        }
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in

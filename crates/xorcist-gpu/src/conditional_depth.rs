@@ -184,6 +184,7 @@ impl Snapshot {
             crate::host::fail(format_args!("conditional SRV snapshot recording moved to another guest queue"));
         }
         self.ready.store(false, Ordering::Release);
+        crate::timeline::point("conditional depth readback issued", self.read.capacity());
     }
 
     pub(crate) fn ready(&self) -> bool {

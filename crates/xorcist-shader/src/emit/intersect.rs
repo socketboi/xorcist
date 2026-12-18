@@ -207,7 +207,7 @@ impl<'a> Lower<'a> {
         let (sort, barycentrics) = match nodes {
             BvhNodes::Resource => (true, true),
             BvhNodes::Memory { word1, word3 } => {
-                // Gen9 reference tooling defines this as part of the node test. Ignoring the
+                // GDKX defines this as part of the node test. Ignoring the
                 // field can change which children the guest traversal visits.
                 if word1 & bvh::BOX_GROWTH_MASK != 0 {
                     return Err("a ray-tracing structure with nonzero box growth");
@@ -801,7 +801,7 @@ impl<'a> Lower<'a> {
         let back_ahead = self.s.m.cmp(c, pred::OLT, t, fzero);
         let back = self.s.m.bin(c, Bin::And, back, back_ahead);
         let ahead = self.s.m.bin(c, Bin::Or, front, back);
-        // Gen9 reference tooling ShortStackCPU resolves ties in the original cyclic
+        // GDKX ShortStackCPU resolves ties in the original cyclic
         // projection. Test those weights before the reciprocal shear
         // changes their rounding or the backwards-ray swap changes axes.
         let dx = pick(self, ray.direction, 1);

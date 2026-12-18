@@ -1814,12 +1814,12 @@ mod tests {
             assert_eq!(wm::GetParent(hwnd), owner);
             wm::SetPropW(hwnd, TITLE_PROC, caption_recorder as *const () as *mut c_void);
             wm::SendMessageW(hwnd, xorcist_gpu::window::brand_message(), 0, 0);
-            assert_eq!(caption(hwnd), "Xorcist");
+            assert_eq!(caption(hwnd), "xorcist");
             assert_eq!(caption(owner), "owner");
             TITLE_TEXT_RECEIVED.set(0);
             assert_ne!(wm::SetWindowTextW(hwnd, w!("after")), 0);
             assert_eq!(TITLE_TEXT_RECEIVED.get(), u16::from(b'a'));
-            assert_eq!(caption(hwnd), "Xorcist");
+            assert_eq!(caption(hwnd), "xorcist");
             wm::DestroyWindow(hwnd);
             wm::DestroyWindow(owner);
         }

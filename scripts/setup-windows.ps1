@@ -1,5 +1,7 @@
 param(
     [string]$DataDirectory = $env:XORCIST_DATA_DIR,
+    [string]$GdkxDirectory = $env:GDKX_ROOT,
+    [string]$GdkxDocumentation = $env:GDKX_DOC_ROOT,
     [string]$BcPackTables = $env:XORCIST_BCPACK_TABLES,
     [switch]$InstallToolchain
 )
@@ -34,6 +36,12 @@ if (!$env:XORCIST_RC -and !(Get-Command rc.exe -ErrorAction SilentlyContinue)) {
     $env:XORCIST_RC = $rc
 }
 if ($BcPackTables) { $env:XORCIST_BCPACK_TABLES = (Resolve-Path -LiteralPath $BcPackTables).Path }
+if (!$GdkxDirectory) {
+    $installedGdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft GDK'
+    if (Test-Path -LiteralPath $installedGdk -PathType Container) { $GdkxDirectory = $installedGdk }
+}
+if ($GdkxDirectory) { $env:GDKX_ROOT = (Resolve-Path -LiteralPath $GdkxDirectory).Path }
+if ($GdkxDocumentation) { $env:GDKX_DOC_ROOT = (Resolve-Path -LiteralPath $GdkxDocumentation).Path }
 $env:XORCIST_DATA_DIR = $data
 if (!$env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $data 'build' }
 if (!$env:XORCIST_CACHE_DIR) { $env:XORCIST_CACHE_DIR = Join-Path $data 'cache' }

@@ -1,4 +1,4 @@
-//! Gen9 metadata words from Gen9 reference tooling GPU Overview Figures 5–8.
+//! Gen9 metadata words from GDKX 261000 GPU Overview Figures 5–8.
 //! The DevPC driver supplies the masked word updates for fast clear and
 //! Raw Expanded. These updates describe metadata only. The caller must
 //! complete any corresponding sample writes before publishing them.

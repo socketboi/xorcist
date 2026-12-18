@@ -184,7 +184,6 @@ fn postdominators(succ: &[Vec<usize>]) -> Vec<Vec<u64>> {
 
 /// Real reconvergence blocks, without the virtual exit. Refuse graphs
 /// with a reachable component that cannot get to any exit.
-#[cfg(any(test, feature = "diagnostics"))]
 pub(in crate::emit) fn reconvergence(st: &Structured, reachable: &[usize]) -> Option<Vec<Option<usize>>> {
     let succ = lane_successors(st)?;
     let mut predecessors = vec![Vec::new(); succ.len()];

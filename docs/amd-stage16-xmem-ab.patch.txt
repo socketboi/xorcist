@@ -1,0 +1,23 @@
+diff --git a/crates/xorcist-gpu/src/replay/snap.rs b/crates/xorcist-gpu/src/replay/snap.rs
+index 97b64837..6d831898 100644
+--- a/crates/xorcist-gpu/src/replay/snap.rs
++++ b/crates/xorcist-gpu/src/replay/snap.rs
+@@ -1807,8 +1807,16 @@ mod tests {
+                 l.CopyBufferRegion(&readback, 0, view_native, 0, TILE);
+             })?;
+             let from = D3D12_TILED_RESOURCE_COORDINATE { X: 1, ..Default::default() };
+-            queue.CopyTileMappings(view_native, &D3D12_TILED_RESOURCE_COORDINATE::default(), source_native,
+-                &from, &D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() }, D3D12_TILE_MAPPING_FLAG_NONE);
++            let to = D3D12_TILED_RESOURCE_COORDINATE::default();
++            let one = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
++            if std::env::var_os("XORCIST_TEST_INITIAL_XMEM_EXPLICIT_BINDING").is_some() {
++                // This fixture gives each ordinary physical tile its own single-tile default heap.
++                let heap = crate::gpu_va::mapped_heap_fixture(&source, TILE).context("mapped source tile's heap")?;
++                queue.UpdateTileMappings(view_native, 1, Some(&to), Some(&one), Some(&heap), 1,
++                    Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&0), Some(&1), D3D12_TILE_MAPPING_FLAG_NONE);
++            } else {
++                queue.CopyTileMappings(view_native, &to, source_native, &from, &one, D3D12_TILE_MAPPING_FLAG_NONE);
++            }
+             let mapped: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+             queue.Signal(&mapped, 1)?;
+             mapped.SetEventOnCompletion(1, Default::default())?;

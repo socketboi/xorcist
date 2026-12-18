@@ -647,6 +647,126 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "xorcist-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "xorcist-formats"
+version = "0.1.0"
+
+[[package]]
+name = "xorcist-game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+ "tracing",
+ "xorcist-core",
+ "xorcist-formats",
+ "xorcist-loader",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xorcist-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mimalloc",
+ "tempfile",
+ "tracing",
+ "xorcist-core",
+ "xorcist-formats",
+ "xorcist-pipeline",
+ "xorcist-shader",
+ "xorcist-simd",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xorcist-hle"
+version = "0.1.0"
+dependencies = [
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "xorcist-core",
+ "xorcist-formats",
+ "xorcist-gpu",
+ "xorcist-loader",
+ "xorcist-pe",
+ "xorcist-simd",
+ "windows",
+ "windows-core",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xorcist-loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "xorcist-core",
+ "xorcist-pe",
+ "windows-sys",
+]
+
+[[package]]
+name = "xorcist-pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "xorcist-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "tempfile",
+ "tracing",
+ "xorcist-core",
+]
+
+[[package]]
+name = "xorcist-shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "xorcist-simd"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -792,15 +912,13 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xorcist"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "memchr",
  "tempfile",
- "walkdir",
- "windows-sys",
  "xorcist-core",
  "xorcist-formats",
  "xorcist-game",
@@ -808,131 +926,13 @@ dependencies = [
  "xorcist-loader",
  "xorcist-pe",
  "xorcist-shader",
-]
-
-[[package]]
-name = "xorcist-core"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "xorcist-formats"
-version = "0.1.1"
-
-[[package]]
-name = "xorcist-game"
-version = "0.1.1"
-dependencies = [
- "memchr",
- "thiserror",
- "tracing",
+ "walkdir",
  "windows-sys",
- "xorcist-core",
- "xorcist-formats",
- "xorcist-loader",
- "zlib-rs",
-]
-
-[[package]]
-name = "xorcist-gpu"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "mimalloc",
- "tempfile",
- "tracing",
- "windows",
- "windows-sys",
- "xorcist-core",
- "xorcist-formats",
- "xorcist-pipeline",
- "xorcist-shader",
- "xorcist-simd",
- "zlib-rs",
-]
-
-[[package]]
-name = "xorcist-hle"
-version = "0.1.1"
-dependencies = [
- "opus-pure",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "windows",
- "windows-core",
- "windows-sys",
- "xorcist-core",
- "xorcist-formats",
- "xorcist-gpu",
- "xorcist-loader",
- "xorcist-pe",
- "xorcist-simd",
- "zlib-rs",
-]
-
-[[package]]
-name = "xorcist-loader"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "thiserror",
- "tracing",
- "windows-sys",
- "xorcist-core",
- "xorcist-pe",
-]
-
-[[package]]
-name = "xorcist-pe"
-version = "0.1.1"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "xorcist-pipeline"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "xorcist-core",
-]
-
-[[package]]
-name = "xorcist-shader"
-version = "0.1.1"
-dependencies = [
- "blake3",
- "thiserror",
- "windows",
- "windows-sys",
- "zlib-rs",
-]
-
-[[package]]
-name = "xorcist-simd"
-version = "0.1.1"
-dependencies = [
- "tracing",
 ]
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
