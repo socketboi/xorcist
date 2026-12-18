@@ -1027,6 +1027,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             }
             super::PackedGroups::Global => {}
             super::PackedGroups::Invalid(reason) => crate::host::fail(format_args!("Barrier: {reason}")),
+            super::PackedGroups::PhysicalHtile(barrier) => super::refuse_physical_htile_barrier(barrier),
         }
     }
     front(this).put(BARRIER_GROUPS, &[u64::from(count)]);

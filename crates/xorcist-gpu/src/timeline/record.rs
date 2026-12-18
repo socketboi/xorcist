@@ -123,6 +123,9 @@ fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: 
     if !on() {
         return;
     }
+    if world_only() && !world_event(kind, t1.saturating_sub(t0), b) {
+        return;
+    }
     let slots = SLOTS.load(Ordering::Acquire);
     if slots.is_null() {
         return;
@@ -463,6 +466,19 @@ struct Asked {
     started: std::time::Instant,
 }
 
+fn world_only() -> bool {
+    crate::asked_for!("XORCIST_TIMELINE_WORLD")
+}
+
+fn world_event(kind: Kind, elapsed: u64, fence: u64) -> bool {
+    match kind {
+        Kind::Calls | Kind::Wake | Kind::Poll | Kind::Sample | Kind::Told => false,
+        Kind::Wait => fence != 0 || elapsed >= frequency() / 1000,
+        Kind::Span | Kind::Kernel => elapsed >= frequency() / 10_000,
+        Kind::Point | Kind::Sent | Kind::Frame => true,
+    }
+}
+
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
 fn parse(text: &str) -> (Option<(Vec<f64>, u64)>, &str) {
     let mut parts = text.splitn(3, ',');
@@ -557,7 +573,7 @@ pub(crate) fn presented() {
         stage.before = Some(super::report::Threads::now());
         tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (XORCIST_TIMELINE)");
         begin();
-        if std::thread::Builder::new().name("xorcist-sample".into()).spawn(sample).is_err() {
+        if !world_only() && std::thread::Builder::new().name("xorcist-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
         if asked.stall > 0.0 && std::thread::Builder::new().name("xorcist-stall".into()).spawn(watch).is_err() {
@@ -568,10 +584,31 @@ pub(crate) fn presented() {
     }
     frame();
     stage.frames += 1;
-    if stage.frames < asked.frames {
+    if world_only() || stage.frames < asked.frames {
         return;
     }
     write(asked, stage, after, "");
+}
+
+/// Native presentation can complete after the guest's Present has returned.
+pub(crate) fn host_presented(present: u64, draws: u64) {
+    if !on() || !world_only() {
+        return;
+    }
+    crate::timeline::point("a host frame ends", present);
+    if draws < 500 {
+        return;
+    }
+    let Some(asked) = asked() else {
+        return;
+    };
+    let stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if !stage.began || stage.writing {
+        return;
+    }
+    if let Some(&after) = asked.after.get(stage.made) {
+        write(asked, stage, after, "");
+    }
 }
 
 /// While a recording goes on: if no present comes for `XORCIST_TIMELINE_STALL`

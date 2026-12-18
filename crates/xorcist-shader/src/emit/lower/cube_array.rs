@@ -6,11 +6,17 @@ use crate::ir::{Inst, Program, Reg, Value};
 use crate::native::{ResourceType, RootType};
 use crate::resource::{Address, Resources, Role, Site, Source};
 
-/// NewBe can emit `image_sample*` with `SQ_RSRC_IMG_2D_ARRAY` for a declared
-/// cube array. The instruction still supplies the cube ABI coordinates. PSV
-/// identifies the original view, and FSSM identifies which table entry the
-/// instruction loads. A register reused for another SRV kind is ambiguous.
-pub(super) fn declared_arrays(parts: &super::Parts<'_>, psv: &[u8]) -> HashSet<Site> {
+#[derive(Default)]
+pub(super) struct DeclaredViews {
+    pub(super) cube_arrays: HashSet<Site>,
+    pub(super) multisampled: HashMap<Site, u32>,
+}
+
+/// Gen9 FSSM can identify the view at a descriptor load, including bindless
+/// loads. For older containers PSV can identify views at known table entries.
+/// Cube arrays can use 2D-array instructions, and MSAA dimensions queries can
+/// read descriptor words without any image instruction.
+pub(super) fn declared_views(parts: &super::Parts<'_>, psv: &[u8]) -> DeclaredViews {
     let bindings = (|| {
         let start = 4usize.checked_add(u32_at(psv, 0).ok()? as usize)?;
         let count = u32_at(psv, start).ok()? as usize;
@@ -23,12 +29,20 @@ pub(super) fn declared_arrays(parts: &super::Parts<'_>, psv: &[u8]) -> HashSet<S
             (3..=5).contains(&ty).then_some((u32_at(row, 8).ok()?, u32_at(row, 12).ok()?, u32_at(row, 16).ok()?))
         }).collect::<Vec<_>>())
     })();
-    let Some(bindings) = bindings.filter(|bindings| bindings.iter().any(|entry| entry.2 == 9)) else {
-        return HashSet::new();
-    };
+    let bindings = bindings.unwrap_or_default();
+    if !bindings.iter().any(|entry| matches!(entry.2, 3 | 8 | 9))
+        && !parts.res.texture_view_loads.iter().any(|&(_, kind)| matches!(kind, 3 | 8 | 9))
+    {
+        return DeclaredViews::default();
+    }
     let scalar: HashMap<Site, Address> = parts.res.scalar.iter().copied().collect();
-    let declared_cube = |src: &Source| {
-        let Source::Loaded { load, first } = *src else { return None };
+    let declared_kind = |load: Site, first| {
+        if first == 0 {
+            let offset = parts.p.blocks[load.0].insts[load.1].machine.offset;
+            if let Some(kind) = parts.res.texture_view_at(offset) {
+                return Some(kind);
+            }
+        }
         let address = scalar.get(&load)?;
         let root = parts.native.layout.get(address.param)?;
         if root.root != RootType::Table || address.dynamic.is_some() || !address.offset.is_multiple_of(4) {
@@ -41,9 +55,10 @@ pub(super) fn declared_arrays(parts: &super::Parts<'_>, psv: &[u8]) -> HashSet<S
         })?;
         let mut kinds = bindings.iter().filter_map(|&(first, last, kind)|
             (first <= binding.lower_bound && binding.lower_bound <= last).then_some(kind));
-        (kinds.next() == Some(9) && kinds.all(|kind| kind == 9)).then_some(())
+        let kind = kinds.next()?;
+        kinds.all(|other| other == kind).then_some(kind)
     };
-    parts.res.descriptors.iter().filter_map(|descriptor| {
+    let cube_arrays = parts.res.descriptors.iter().filter_map(|descriptor| {
         if descriptor.role != Role::Resource { return None }
         let (block, instruction) = descriptor.site;
         let inst = &parts.p.blocks[block].insts[instruction];
@@ -53,15 +68,24 @@ pub(super) fn declared_arrays(parts: &super::Parts<'_>, psv: &[u8]) -> HashSet<S
             return None;
         }
         let sources = descriptor.source.leaves();
-        (!sources.is_empty() && sources.iter().all(|source| declared_cube(source).is_some())).then_some(descriptor.site)
-    }).collect()
+        (!sources.is_empty() && sources.iter().all(|source| match source {
+            Source::Loaded { load, first } => declared_kind(*load, *first) == Some(9),
+            _ => false,
+        })).then_some(descriptor.site)
+    }).collect();
+    let multisampled = parts.res.scalar.iter().filter_map(|&(site, _)| {
+        let kind = declared_kind(site, 0)?;
+        matches!(kind, 3 | 8).then_some((site, kind))
+    }).collect();
+    DeclaredViews { cube_arrays, multisampled }
 }
 
-/// Cube image sites (`dim` 3) that view a `TextureCubeArray` rather than a
-/// `TextureCube`. GFX10 MIMG has no array bit for cubes: the compiler encodes
-/// the face operand as `8 * slice + face`, and only `TextureCubeArray` reads
-/// channel 2 (the face count) of `image_get_resinfo`. Any cube site sharing a
-/// descriptor with an array site takes the array kind as well.
+/// Image sites that view a `TextureCubeArray`. GFX10 MIMG uses `8 * slice +
+/// face`, and only `TextureCubeArray` reads the face count with
+/// `image_get_resinfo`. NewBe can emit the 2D-array encoding even for heap
+/// indices that have no declared binding. In that case also require all
+/// three cube-coordinate producers before interpreting the operand as a
+/// cube face, since a plain array slice can be any nonnegative integer.
 pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
     let mut defs = HashMap::new();
     let mut phis = HashMap::new();
@@ -329,6 +353,32 @@ pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
                 _ => false,
             }
         }
+
+        fn derives_from_cube_coordinate(&self, value: Value, name: &str, depth: u8) -> bool {
+            if depth == 0 {
+                return false;
+            }
+            let Some(inst) = self.defs.get(&value) else {
+                return false;
+            };
+            if inst.name() == name {
+                return true;
+            }
+            let Fields::Valu(vf) = &inst.fields else {
+                return false;
+            };
+            if vf.sdwa.is_some() || vf.dpp.is_some() || vf.clamp {
+                return false;
+            }
+            let dst = match inst.name() {
+                "v_mac_f32" | "v_fmac_f32" => vf.dst.as_ref(),
+                "v_fma_f32" | "v_mad_f32" | "v_add_f32" | "v_mul_f32" | "v_mov_b32" => None,
+                _ => return false,
+            };
+            vf.src.iter().chain(dst).filter_map(|op| Self::reg_val(inst, op)).any(|src| {
+                self.derives_from_cube_coordinate(src, name, depth - 1)
+            })
+        }
     }
 
     let ctx = Ctx { defs, phis };
@@ -340,13 +390,14 @@ pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
         .map(|d| (d.site, &d.source))
         .collect();
     let mut sites: Vec<(Site, Option<&Source>, bool)> = Vec::new();
+    let mut out = HashSet::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let Fields::Image {
                 data,
                 addr,
                 dmask,
-                dim: 3,
+                dim: dim @ (3 | 5),
                 a16,
                 ..
             } = &inst.fields
@@ -392,6 +443,13 @@ pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
                     && let Some(fv) = inst.read(Reg::V(r))
                 {
                     direct = ctx.is_array_face(fv, half, &mut HashSet::new());
+                    if *dim == 5 && direct && !*a16
+                        && ["v_cubesc_f32", "v_cubetc_f32", "v_cubeid_f32"].iter().enumerate()
+                            .all(|(k, name)| regs.get(coord_base + k).and_then(|&r| inst.read(Reg::V(r)))
+                                .is_some_and(|v| ctx.derives_from_cube_coordinate(v, name, 5)))
+                    {
+                        out.insert(site);
+                    }
                 }
             } else if name == "image_get_resinfo" {
                 let m = if *dmask == 0 { 1 } else { *dmask };
@@ -404,7 +462,9 @@ pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
                         .is_some_and(|v| live.contains(&v));
                 }
             }
-            sites.push((site, descs.get(&site).copied(), direct));
+            if *dim == 3 {
+                sites.push((site, descs.get(&site).copied(), direct));
+            }
         }
     }
 
@@ -436,7 +496,6 @@ pub(super) fn cube_arrays(p: &Program, res: &Resources) -> HashSet<Site> {
                 .any(|lb| la == lb || leaf_addr(la).is_some() && leaf_addr(la) == leaf_addr(lb))
         })
     };
-    let mut out = HashSet::new();
     for &(site, src, direct) in &sites {
         if direct
             || src.is_some_and(|s| {
@@ -457,6 +516,39 @@ mod tests {
     use super::super::{Parts, lower};
     use crate::native::{HwStage, NativeProgram, StageIo};
     use crate::{io, ir, resource, structure};
+
+    #[test]
+    fn array_encoding_requires_cube_coordinates_without_a_declared_view() {
+        let prologue = [
+            0xBE84_0300u32, 0xBE85_0380, // s[4:5] = resource table
+            0xBE86_0301, 0xBE87_0380, // s[6:7] = sampler table
+            0xF40C_0202, 0xFA00_0000, // s[8:15] = SRV
+            0xF408_0403, 0xFA00_0000, // s[16:19] = sampler
+            0xBE83_03F2, // s3 = 1.0
+            0x7E00_02F2, // v0 = 1.0 (cube slice)
+        ];
+        let cube = [
+            0xD545_0001, 0x0201_0003, // v_cubesc_f32 v1, s3, 0, 0
+            0xD546_0002, 0x0201_0003, // v_cubetc_f32 v2, s3, 0, 0
+            0xD544_0003, 0x0201_0003, // v_cubeid_f32 v3, s3, 0, 0
+            0x3E06_00FF, 0x4100_0000, // v_mac_f32 v3, 8.0, v0
+        ];
+        let array = [
+            0x7E02_02F0, // v1 = 0.5
+            0x7E04_02F0, // v2 = 0.5
+            0x7E06_02FF, 0x4120_0000, // v3 = 10.0 (ordinary array slice)
+        ];
+        let sample = [0xF09C_0128, 0x0082_0401, S_ENDPGM]; // image_sample_lz, dim 2DArray
+        for (coordinates, expected) in [(cube.as_slice(), 1), (array.as_slice(), 0)] {
+            let code: Vec<u8> = prologue.iter().chain(coordinates).chain(&sample)
+                .flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let (layout, _) = texture_tables();
+            let res = resource::track(&p, &layout, HwStage::Cs, Some(&st)).unwrap();
+            assert_eq!(super::cube_arrays(&p, &res).len(), expected);
+        }
+    }
 
     #[test]
     fn cube_array_encodings_and_linked_resinfo_lower() {
@@ -653,13 +745,38 @@ mod tests {
         let mut psv = vec![0u8; 52];
         psv[..4].copy_from_slice(&48u32.to_le_bytes());
         psv.extend([1u32, 24, 3, 1, 0, 0, 9, 0].into_iter().flat_map(u32::to_le_bytes));
-        assert_eq!(super::declared_arrays(&parts, &psv).len(), 1);
+        assert_eq!(super::declared_views(&parts, &psv).cube_arrays.len(), 1);
         let cube = super::super::lower_container(&parts, [0; 16], &psv).unwrap();
         psv[52..56].copy_from_slice(&2u32.to_le_bytes());
         psv.extend([3u32, 0, 0, 0, 7, 0].into_iter().flat_map(u32::to_le_bytes));
-        assert!(super::declared_arrays(&parts, &psv).is_empty());
+        assert!(super::declared_views(&parts, &psv).cube_arrays.is_empty());
         let array = super::super::lower_container(&parts, [0; 16], &psv).unwrap();
         assert_ne!(cube.dxil, array.dxil);
+
+        // A dimensions query has no cube coordinates. With no PSV binding,
+        // the FSSM load kind distinguishes the identical MIMG encodings.
+        let query_native = NativeProgram {
+            code: ps_words.iter().flat_map(|&word| match word {
+                0xF094_0118 => 0xF038_0128u32,
+                0x0082_0401 => 0x0002_0401,
+                _ => word,
+            }.to_le_bytes()).collect(),
+            ..ps_native.clone()
+        };
+        let p = ir::build(&query_native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let mut res = resource::track(&p, &query_native.layout, HwStage::Ps, Some(&st)).unwrap();
+        let (load, _) = res.scalar[0];
+        let offset = p.blocks[load.0].insts[load.1].machine.offset;
+        let io = io::raise(&p, &query_native).unwrap();
+        for (kind, expected) in [(7, 0), (9, 1)] {
+            res.texture_view_loads = vec![(offset, kind)];
+            let query = Parts {
+                native: &query_native, p: &p, st: &st, io: &io, res: &res,
+                inputs: parts.inputs.clone(), outputs: parts.outputs.clone(), prims: vec![], mesh_stride: 0,
+            };
+            assert_eq!(super::declared_views(&query, &[]).cube_arrays.len(), expected);
+        }
         #[cfg(windows)]
         if let Ok(mut v) = crate::emit::validator::Validator::load(
             crate::emit::validator::Validator::default_path().as_deref(),

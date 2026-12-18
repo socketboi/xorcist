@@ -170,7 +170,7 @@ public static class XorcistPreloadNative {
         $form.FormBorderStyle = 'None'
         $form.StartPosition = 'CenterScreen'
         $form.ClientSize = New-Object Drawing.Size($W, $H)
-        $form.Text = 'Xorcist: preloading shaders'
+        $form.Text = 'xorcist: preloading shaders'
         $form.BackColor = $ink
         $form.KeyPreview = $true
         $form.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($form, $true, $null)
@@ -186,7 +186,7 @@ public static class XorcistPreloadNative {
             if ($sync.Phase -ne 'preload' -or $sync.Skipped) { return }
             $answer = [Windows.Forms.MessageBox]::Show($form,
                 "Stop the preload and start the game now?`n`nWhat is done so far is kept: the next preload goes on from there.",
-                'Xorcist', 'YesNo', 'Question')
+                'xorcist', 'YesNo', 'Question')
             if ($answer -ne 'Yes' -or $sync.Phase -ne 'preload') { return }
             $sync.Skipped = $true
             # `xorcist preload` is the launcher's child; /T takes the pipeline processes it started with it.

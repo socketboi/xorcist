@@ -192,6 +192,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"XORCIST_SAMPLED_MARKS=1");
             bytes.push(0);
         }
+        if xorcist_shader::emit::sparse_provenance_on() {
+            bytes.extend_from_slice(b"XORCIST_SPARSE_PROVENANCE=1\0");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&xorcist_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`XORCIST_BVH_NO_HIT=1`,

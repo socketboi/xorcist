@@ -122,7 +122,10 @@ enum Held {
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
-    Run(Vec<crate::list::Detached>, Vec<usize>),
+    Run(Vec<crate::list::Detached>, Vec<usize>, RunPreparation),
+    /// The issuer dropped the command lock to prepare this checked Draw.
+    PreparingMesh,
+    MeshRetirement(Box<crate::list::MeshRetirement>, Vec<crate::list::Detached>),
     Open(Arc<crate::list::OpenSubmission>),
     /// A signal of the queue's, due after what it holds before it (the fence
     /// is held as for a wait).
@@ -131,6 +134,10 @@ enum Held {
     GpuRemap(crate::gpu_va::Batch),
     Dma(Vec<crate::gpu_va::DmaRecording>),
 }
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunPreparation { Separate, MayGroup }
 
 // SAFETY: what a line holds is host lists and the title's blocks and state
 // that go with them. A line is reached only under its mutex, and the host
@@ -268,14 +275,15 @@ pub(crate) fn cuts() -> bool {
 
 /// The queue issuer owns both the ready prefix and the later segments.
 #[cfg(windows)]
-fn submit_cut(this: This, lists: &[This]) {
+fn submit_cut(this: This, lists: &[This], execution: ExecutionTag) {
     let parts = crate::list::detach_parts(lists);
+    let preparation = if execution == ExecutionTag::default() { RunPreparation::MayGroup } else { RunPreparation::Separate };
     let queue = queue(this);
     {
         let mut held = lock(&queue.held.commands);
         for (waits, lists, order) in parts {
             held.extend(waits.into_iter().map(Held::Value));
-            held.push(Held::Run(lists, order));
+            held.push(Held::Run(lists, order, preparation));
         }
     }
     register(this);
@@ -340,7 +348,7 @@ fn submit_split(this: This, lists: &[This]) {
             let waits: Vec<crate::list::ValueWait> = by[from..to].concat();
             pieces.extend(waits.into_iter().map(Held::Value));
             let (taken, order) = crate::list::detach(&lists[from..to]);
-            pieces.push(Held::Run(taken, order));
+            pieces.push(Held::Run(taken, order, RunPreparation::Separate));
             from = to;
         }
         lock(&queue(this).held.commands).extend(pieces);
@@ -397,11 +405,15 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
     let mut issued = false;
     let native_compute = q.kind.is_some_and(crate::list::native_compute);
     loop {
+        if let Some(Held::MeshRetirement(retirement, _)) = held.first_mut() && !retirement.ready() {
+            break;
+        }
         match held.first() {
             None => break,
+            Some(Held::PreparingMesh) => break,
+            Some(Held::MeshRetirement(..)) => {}
             Some(Held::Run(..)) if native_compute && !q.native_work_ready() => break,
-            Some(Held::Run(lists, _)) if conditional_pending(lists).is_some() => break,
-            Some(Held::Run(lists, _)) if mesh_pending(lists).is_some() => break,
+            Some(Held::Run(lists, ..)) if pending_run(lists).is_some() => break,
             Some(entry) if !(matches!(entry, Held::GpuRemap(_) | Held::Dma(_))
                 || native_compute && matches!(entry, Held::Run(..) | Held::Open(..))) && !crate::gpu_va::mapping_ready(q.id) => break,
             Some(Held::Wait(fence, value))
@@ -429,11 +441,11 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
         match held.remove(0) {
             Held::Wait(..) | Held::WaitX(..) => {}
             Held::Open(open) => {
-                let (segments, closed) = open.take();
+                let (parts, closed) = open.take_parts();
                 let mut work = Vec::new();
-                for (waits, segment) in segments {
+                for (waits, lists, order) in parts {
                     work.extend(waits.into_iter().map(Held::Value));
-                    work.push(Held::Run(vec![segment], vec![0]));
+                    work.push(Held::Run(lists, order, RunPreparation::Separate));
                 }
                 if !closed {
                     work.push(Held::Open(open));
@@ -441,11 +453,49 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
                 held.splice(..0, work);
             }
             Held::Value(..) => {}
-            Held::Run(lists, order) => {
-                if run_mesh_continuation(q, &lists, &order) {
+            Held::PreparingMesh => unreachable!("a preparation occupies the front until its issuer publishes retirement"),
+            Held::MeshRetirement(retirement, _owner) => retirement.finish(),
+            Held::Run(mut lists, mut order, preparation) => {
+                if let Some(draw) = mesh_continuation_for(q, &lists, &order) {
+                    let host = crate::host::host().expect("mesh continuation host");
+                    // Resolving dependent selectors can submit GPU work and
+                    // wait for its results. Keep this FIFO position reserved
+                    // while allowing producers to append to it in parallel.
+                    held.insert(0, Held::PreparingMesh);
+                    drop(held);
+                    let mut retirement = draw.issue(host, q.id, |recorded| {
+                        take_private_selector_tail(&mut lock(&line.commands), q, &lists[order[0]], Some(recorded))
+                    });
+                    if let Some(submission) = retirement.shared_submission() {
+                        q.note_direct_work(submission);
+                    } else if retirement.can_pipeline() && !retirement.ready() {
+                        // Keep the original guarded command at the head of the FIFO.
+                        // Issue only the next private snapshot. Its ordinary issue path
+                        // sees the head's submitted writes and waits if its inputs depend
+                        // on their CPU publication. No successor Draw goes out here.
+                        let next = take_private_selector_tail(&mut lock(&line.commands), q, &lists[order[0]], None);
+                        if let Some(next) = next {
+                            let submission = crate::host::two_queues::for_title(q.kind, 0,
+                                || host.execute_late(vec![next], vec![0], q.direct_source()));
+                            q.note_direct_work(submission);
+                            retirement.note_pipelined_prefix(submission);
+                        }
+                    }
+                    held = lock(&line.commands);
+                    let Some(front @ Held::PreparingMesh) = held.first_mut() else {
+                        crate::host::fail(format_args!("the guest queue lost its checked Draw preparation"));
+                    };
+                    *front = Held::MeshRetirement(Box::new(retirement), lists);
                     issued = true;
                     continue;
                 }
+                let parts = if preparation == RunPreparation::MayGroup && q.kind == Some(0)
+                    && crate::host::late()
+                {
+                    group_ready_parts(&mut held, &mut lists, &mut order, crate::host::joins())
+                } else {
+                    Vec::new()
+                };
                 begin_conditional(q, &lists, &order);
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(q.address, || {
@@ -475,7 +525,7 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
                 {
                     // Not waited for: the host keeps the lists
                     // until they are settled.
-                    let number = crate::host::two_queues::for_title(q.kind, 0, || host.execute_late(lists, order, q.direct_source()));
+                    let number = crate::host::two_queues::for_title(q.kind, 0, || host.execute_parts(lists, order, &parts, q.direct_source()));
                     q.note_direct_work(number);
                 } else {
                     let ran = {
@@ -515,6 +565,96 @@ fn drain_queue(q: QueueToken, line: &Arc<QueueLine>) -> bool {
         }
     }
     issued
+}
+
+#[cfg(windows)]
+fn take_private_selector_tail(
+    held: &mut Vec<Held>, queue: QueueToken, owner: &crate::list::Detached, recorded: Option<&crate::host::HostList>,
+) -> Option<crate::list::Detached> {
+    // The following prefix must be an adjacent part of the same recording.
+    // A guest wait, signal, other Execute or arbitrary drawing between the
+    // two operations must keep its original FIFO position.
+    let Some(Held::Run(lists, order, _)) = held.get(1) else {
+        selector_batch_refused("queue boundary");
+        return None;
+    };
+    if !can_append_selector_tail(queue, owner, recorded, lists, order) { return None }
+    let Held::Run(mut lists, order, _) = held.remove(1) else { unreachable!("private selector tail changed under the queue lock"); };
+    begin_conditional(queue, &lists, &order);
+    lists.pop()
+}
+
+#[cfg(windows)]
+fn can_append_selector_tail(
+    queue: QueueToken, owner: &crate::list::Detached, recorded: Option<&crate::host::HostList>,
+    lists: &[crate::list::Detached], order: &[usize],
+) -> bool {
+    if order.len() != 1 || lists.len() != 1 {
+        selector_batch_refused("multiple native lists");
+        return false;
+    }
+    let next = &lists[order[0]];
+    let refusal = if next.mesh_continuation().is_some() { "continuation" }
+        else if !owner.shares_recording(next) { "recording boundary" }
+        else if pending_run(lists).is_some() { "pending dependency" }
+        else if let Some(reason) = next.host().private_selector_refusal() { reason }
+        else if recorded.is_none() && !next.host().selector_prefix_reads_declared_spans() { "late texture upload spans" }
+        else if recorded.is_none() && !next.host().selector_prefix_has_completed_depth(queue.direct_source()) {
+            "depth producer has not landed"
+        }
+        else if recorded.is_some_and(|head| !head.can_share_selector_fence(next.host())) { "overlapping or published writes" }
+        else { return true };
+    selector_batch_refused(refusal);
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn selector_batch_refused(reason: &str) {
+    #[cfg(feature = "diagnostics")]
+    if crate::asked_for!("XORCIST_EXECUTION_TRACE") && crate::asked_for!("XORCIST_BINDLESS_BATCH_PREFIX") {
+        tracing::info!(target: "xorcist_gpu::selector_batch", reason, "selector prefix cannot share guarded submission");
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = reason;
+}
+
+/// Share CPU preparation across adjacent, ready submissions. The part offsets
+/// keep each guest Execute at its original native submission boundary.
+#[cfg(windows)]
+fn group_ready_parts(
+    held: &mut Vec<Held>, lists: &mut Vec<crate::list::Detached>, order: &mut Vec<usize>,
+    (most_parts, most_lists): (usize, usize),
+) -> Vec<usize> {
+    if most_parts < 2 || order.is_empty() || !plain_preparation(lists) {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    while parts.len() + 1 < most_parts {
+        let Some(Held::Run(next, next_order, RunPreparation::MayGroup)) = held.first() else { break; };
+        if next_order.is_empty() || order.len() + next_order.len() > most_lists
+            || !plain_preparation(next) || prior_execution(next).is_some()
+        {
+            break;
+        }
+        let next_recordings: Vec<_> = next_order.iter().map(|&index| next[index].host()).collect();
+        if !crate::host::joinable(order.iter().map(|&index| lists[index].host()), &next_recordings) {
+            break;
+        }
+        let Held::Run(more, then, _) = held.remove(0) else { unreachable!("ready part changed under the queue lock"); };
+        parts.push(order.len());
+        let first = lists.len();
+        order.extend(then.into_iter().map(|index| first + index));
+        lists.extend(more);
+    }
+    if !parts.is_empty() {
+        crate::timeline::point("prepared adjacent Direct submissions", parts.len() as u64 + 1);
+    }
+    parts
+}
+
+#[cfg(windows)]
+fn plain_preparation(lists: &[crate::list::Detached]) -> bool {
+    lists.iter().all(|list| list.mesh_continuation().is_none() && list.host().allows_early_preparation())
 }
 
 #[cfg(windows)]
@@ -638,23 +778,56 @@ fn census_line(frames: f64) {
 }
 
 #[cfg(windows)]
-fn conditional_pending(lists: &[crate::list::Detached]) -> Option<Arc<crate::conditional_depth::Snapshot>> {
-    lists.iter().filter(|list| list.mesh_continuation().is_none())
-        .find_map(|list| list.host().conditional_depth_parts().1.filter(|proof| !proof.ready()))
+enum PendingRun {
+    ConditionalDepth(Arc<crate::conditional_depth::Snapshot>),
+    SelectorSnapshot(Arc<crate::bindless_snapshot::Snapshot>),
+    PriorExecution(u64),
 }
 
 #[cfg(windows)]
-fn mesh_pending(lists: &[crate::list::Detached]) -> Option<Arc<crate::bindless_snapshot::Snapshot>> {
-    lists.iter().filter_map(crate::list::Detached::mesh_continuation)
-        .find_map(crate::list::MeshContinuation::waiting_for_snapshot)
+impl PendingRun {
+    fn ready(&self) -> bool {
+        match self {
+            Self::ConditionalDepth(proof) => proof.ready(),
+            Self::SelectorSnapshot(proof) => proof.ready(),
+            Self::PriorExecution(number) => crate::host::submissions().1 >= *number,
+        }
+    }
+}
+
+/// A replay leases the same closed recording. Keep its guest queue runnable
+/// only after the previous submission releases the native storage it uses.
+#[cfg(windows)]
+fn prior_execution(lists: &[crate::list::Detached]) -> Option<u64> {
+    lists.iter().filter(|list| list.mesh_continuation().is_none())
+        .filter_map(|list| list.host().pending_execution()).max()
+}
+
+/// Direct and Thin use the same dependencies for a closed run or a published
+/// open prefix. The host still validates mutable bindings at native issue.
+#[cfg(windows)]
+fn pending_run(lists: &[crate::list::Detached]) -> Option<PendingRun> {
+    let conditional = lists.iter().filter(|list| list.mesh_continuation().is_none())
+        .find_map(|list| list.host().conditional_depth_parts().1.filter(|proof| !proof.ready()));
+    let selector = || lists.iter().filter_map(crate::list::Detached::mesh_continuation)
+        .find_map(crate::list::MeshContinuation::waiting_for_snapshot);
+    conditional.map(PendingRun::ConditionalDepth)
+        .or_else(|| selector().map(PendingRun::SelectorSnapshot))
+        .or_else(|| prior_execution(lists).map(PendingRun::PriorExecution))
+}
+
+#[cfg(windows)]
+fn mesh_continuation_for<'a>(q: QueueToken, lists: &'a [crate::list::Detached], order: &[usize]) -> Option<&'a crate::list::MeshContinuation> {
+    let draw = lists.iter().find_map(crate::list::Detached::mesh_continuation)?;
+    if q.kind != Some(0) || order.len() != 1 {
+        crate::host::fail(format_args!("protected mesh continuation must occupy one guest Direct segment"));
+    }
+    Some(draw)
 }
 
 #[cfg(windows)]
 fn run_mesh_continuation(q: QueueToken, lists: &[crate::list::Detached], order: &[usize]) -> bool {
-    let Some(draw) = lists.iter().find_map(crate::list::Detached::mesh_continuation) else { return false };
-    if q.kind != Some(0) || order.len() != 1 {
-        crate::host::fail(format_args!("protected mesh continuation must occupy one guest Direct segment"));
-    }
+    let Some(draw) = mesh_continuation_for(q, lists, order) else { return false };
     let host = crate::host::host().expect("mesh continuation host");
     draw.execute(host, q.id);
     true
@@ -873,7 +1046,7 @@ fn execute_tagged(this: This, count: u32, lists: *const This, execution: Executi
                 let mut held = lock(&queue(this).held.commands);
                 for (waits, segments, order) in parts {
                     held.extend(waits.into_iter().map(Held::Value));
-                    held.push(Held::Run(segments, order));
+                    held.push(Held::Run(segments, order, RunPreparation::Separate));
                 }
             }
             register(this);
@@ -881,7 +1054,7 @@ fn execute_tagged(this: This, count: u32, lists: *const This, execution: Executi
             return;
         }
         if cuts() && !this.is_null() {
-            submit_cut(this, lists);
+            submit_cut(this, lists, execution);
             return;
         }
         if split() && !this.is_null() {
@@ -903,7 +1076,7 @@ fn execute_tagged(this: This, count: u32, lists: *const This, execution: Executi
         }
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order)
+            Held::Run(taken, order, RunPreparation::Separate)
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -954,7 +1127,7 @@ fn submit_open_held(this: This, lists: &[This]) {
         } else {
             for (waits, segments, order) in crate::list::detach_parts(&[list]) {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(segments, order));
+                held.push(Held::Run(segments, order, RunPreparation::Separate));
             }
         }
     }
@@ -2020,7 +2193,7 @@ pub(crate) fn map_native_test_page(destination: u64, pool: u64) {
 }
 
 /// Decode all ranges before queue synchronization or modifications. The
-/// Gen9 enum matches the Gen9 reference tooling page-mapping range type and flags reference.
+/// Gen9 enum matches the GDKX page-mapping range type and flags reference.
 /// The legacy CPU alias bridge supports only the base 64 KiB operation.
 unsafe fn plan_page_mappings(
     batches: &[PageBatch], pool: u64, pool_pages: u32, flags: u32,
@@ -3244,6 +3417,76 @@ mod tests {
         let mut f = null;
         assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
         f
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires native Direct list recording in a separate process"]
+    fn ready_direct_preparation_keeps_each_execute_and_stops_at_signal() -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use windows::Win32::Graphics::Direct3D12::{ID3D12CommandAllocator, ID3D12GraphicsCommandList};
+        use windows::core::Interface;
+
+        ensure!(!crate::list::thin::on(), "Direct recording fixture");
+        ensure!(crate::host::late(), "requires deferred Direct submission");
+        let host = crate::host::host().context("native Direct host")?;
+        let null: This = std::ptr::null();
+        crate::device::note_runtime_build(crate::device::NEWER_LAYOUT_BUILD);
+        let mut device = null;
+        assert_eq!(crate::device::create(null.cast(), &crate::device::CHECKED_VERSION, &crate::device::IID, &mut device), S_OK);
+        assert!(crate::device::newer());
+        let iid = |id: windows::core::GUID| guid(id.data1, id.data2, id.data3, id.data4);
+        let mut allocator = null;
+        assert_eq!(crate::list::create_allocator(device, 0, &iid(ID3D12CommandAllocator::IID), &mut allocator), S_OK);
+        let words = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        let recording = |word: &AtomicU64, value| {
+            let mut list = null;
+            assert_eq!(crate::list::create_list(device, 0, 0, allocator, null,
+                &iid(ID3D12GraphicsCommandList::IID), &mut list), S_OK);
+            slot::<extern "system" fn(This, u64, u64, u32, u32)>(list, 0x240)(list, word.as_ptr() as u64, value, 0, 0);
+            assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+            let part = crate::list::detach(&[list]);
+            title_release(list);
+            part
+        };
+        let (mut first, mut order) = recording(&words[0], 11);
+        let (second, second_order) = recording(&words[1], 22);
+        let (third, third_order) = recording(&words[2], 33);
+        title_release(allocator);
+        let fence = new_fence();
+        let mut held = vec![
+            Held::Run(second, second_order, RunPreparation::MayGroup),
+            Held::Signal(crate::fence::FenceRef::retain(fence), 1),
+            Held::Run(third, third_order, RunPreparation::MayGroup),
+        ];
+        let parts = group_ready_parts(&mut held, &mut first, &mut order, (4, 8));
+        assert_eq!(parts, vec![1]);
+        assert_eq!(order, vec![0, 1]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(held.len(), 2);
+        assert!(matches!(held.first(), Some(Held::Signal(_, 1))));
+        assert!(matches!(held.get(1), Some(Held::Run(..))));
+        assert_eq!(crate::fence::completed(fence), 0);
+
+        let queue = new_queue();
+        let token = queue_token(queue);
+        let submission = host.execute_parts(first, order, &parts, token.direct_source());
+        token.note_direct_work(submission);
+        assert_eq!(signal(queue, fence, 1), S_OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while crate::fence::completed(fence) < 1 && std::time::Instant::now() < deadline {
+            release_held();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(crate::fence::completed(fence), 1);
+        assert_eq!(words.each_ref().map(|word| word.load(Ordering::Acquire)), [11, 22, 0]);
+        assert!(host.log_messages().is_none());
+        let (adapter, _) = host.adapter_name().context("DXGI adapter")?;
+        eprintln!("{adapter}: two prepared Direct Executes retired before the guest Signal");
+        title_release(queue);
+        title_release(fence);
+        title_release(device);
+        Ok(())
     }
 
     /// The title's own release of an object (slot 2).
@@ -5479,7 +5722,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             if matches!(alias, AliasFixture::Takeover) {
                 let offset = a.ranges.first().context("fixture needs a physical tile")?.0 as u64 * PAGE;
                 let address = depth_section.as_ref().unwrap().address(offset as usize);
-                let ordinary = crate::inplace::native_buffer_tile(&host.device, address).context("ordinary view of depth backing")?;
+                let ordinary = crate::inplace::native_buffer_tile(&host.device, address)
+                    .map_err(|error| anyhow::anyhow!("ordinary view of depth backing: {}", error.report().1))?;
                 gpu_va::check_shared_ordinary_alias_order(depth.clone(), &ordinary, offset)?;
             }
             let (a, b) = (crate::alias_rt::queue_bindings(a), crate::alias_rt::queue_bindings(b));

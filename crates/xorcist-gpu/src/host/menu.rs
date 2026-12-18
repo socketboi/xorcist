@@ -57,7 +57,7 @@ const ROWS: usize = 16;
 #[cfg(test)]
 const LINES: u32 = ROWS as u32 + 8;
 /// The box's title.
-const TITLE: &str = "XORCIST SETTINGS";
+const TITLE: &str = "xorcist settings";
 /// The action that preloads shaders, and what is said of it while it is picked.
 const PRELOAD: usize = 0;
 const ABOUT_PRELOAD: [&str; 3] = [

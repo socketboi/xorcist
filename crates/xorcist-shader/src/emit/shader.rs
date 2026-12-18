@@ -48,15 +48,33 @@ pub const SPARSE_TEXTURE_CUBE_KEY: u32 = 1 << 29;
 pub const SPARSE_MISS_SHIFT: u32 = SPARSE_TEXTURE_CUBE_KEY.trailing_zeros() - 1;
 /// A guarded draw reports an unresolved sparse texture descriptor through this UAV.
 pub const SLOT_SPARSE_CHECK: u8 = 248;
+
+/// Emit diagnostic stores of the exact sparse table row used by the shader.
+pub fn sparse_provenance_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("XORCIST_SPARSE_PROVENANCE")
+            .is_some_and(|value| !value.is_empty() && value != "0"))
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    { false }
+}
+
+struct SparseCheck {
+    miss: V,
+    encoded: V,
+    provenance: Option<(V, V)>,
+}
 /// Entries in the contiguous guard range are float 2D, float array, UINT 2D and cube.
 pub const SPARSE_GUARD_NULL_COUNT: u32 = 4;
 /// Binary lifting needs this many steps to cover the snapshot row count.
 pub const SPARSE_TEXTURE_BITS: u32 = 20;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << VIEW_COMPONENT_SHIFT) - 1;
-/// A typed buffer UAV's component count, with four encoded as zero.
+/// A typed UAV's component count, with four encoded as zero.
 pub const VIEW_COMPONENT_SHIFT: u32 = 28;
-/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
+/// In a [`SLOT_STRIDES`] dword: a typed view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After Xorcist 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
@@ -850,8 +868,8 @@ impl Shader {
         // on a linked mesh/pixel pipeline that WARP compiled.
         for (block, handle, index, kind) in handles.into_iter().rev() {
             let first = self.m.block_length(block);
-            let (native, miss) = self.sparse_texture_index(block, table, index, kind, check.is_some());
-            if let Some((miss, encoded)) = miss
+            let (native, evidence) = self.sparse_texture_index(block, table, index, kind, check.is_some());
+            if let Some(SparseCheck { miss, encoded, provenance }) = evidence
                 && let Some(check) = check
             {
                 let zero = self.m.i32(0);
@@ -863,13 +881,18 @@ impl Shader {
                 let umax = self.m.i32(7);
                 self.op(block, "atomicBinOp.i32", Attr::NoUnwind, self.t.i32, 78,
                     &[check, umax, zero, undef, undef, candidate]);
+                if let Some((offset, generation)) = provenance {
+                    let or = self.m.i32(2);
+                    self.op(block, "atomicBinOp.i32", Attr::NoUnwind, self.t.i32, 78,
+                        &[check, or, offset, undef, undef, generation]);
+                }
             }
             self.m.move_new_instructions(block, first, Some(handle));
             self.m.set_sparse_texture_index(handle, native);
         }
     }
 
-    fn sparse_texture_index(&mut self, block: usize, table: V, index: V, kind: u32, checked: bool) -> (V, Option<(V, V)>) {
+    fn sparse_texture_index(&mut self, block: usize, table: V, index: V, kind: u32, checked: bool) -> (V, Option<SparseCheck>) {
         use super::bitcode::{Bin, Cast, pred};
         let zero = self.m.i32(0);
         let four = self.m.i32(4);
@@ -908,9 +931,10 @@ impl Shader {
             let before = self.m.cmp(block, pred::IULT, row_key, key);
             first = self.m.select(block, before, probe, first);
         }
-        let row = self.m.bin(block, Bin::Add, first, one);
-        let byte = self.m.bin(block, Bin::Shl, row, four);
-        let row_mask = if checked { self.m.i8(3) } else { slot_mask };
+        let row_index = self.m.bin(block, Bin::Add, first, one);
+        let byte = self.m.bin(block, Bin::Shl, row_index, four);
+        let trace = checked && sparse_provenance_on();
+        let row_mask = if trace { self.m.i8(15) } else if checked { self.m.i8(3) } else { slot_mask };
         let row = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret,
             139, &[table, byte, undef, row_mask, four]);
         let slot = word(self, row, 1);
@@ -920,8 +944,8 @@ impl Shader {
         let unchecked = if kind == SPARSE_TEXTURE_CUBE_KIND { index }
             else { self.m.select(block, enabled, slot, index) };
         if checked {
-            let armed = word(self, count_row, 2);
-            let armed = self.m.cmp(block, pred::NE, armed, zero);
+            let flags = word(self, count_row, 2);
+            let armed = self.m.cmp(block, pred::NE, flags, zero);
             let row_key = word(self, row, 0);
             let same_key = self.m.cmp(block, pred::EQ, row_key, key);
             let limit = self.m.i32(1 << SPARSE_MISS_SHIFT);
@@ -944,7 +968,18 @@ impl Shader {
             let encoded = self.m.bin(block, Bin::Or, index, tag);
             let out_of_range = self.m.i32(u32::MAX);
             let encoded = self.m.select(block, in_range, encoded, out_of_range);
-            return (index_or_slot, Some((miss, encoded)));
+            let provenance = trace.then(|| {
+                let bit = self.m.i32(2);
+                let enabled = self.m.bin(block, Bin::And, flags, bit);
+                let enabled = self.m.cmp(block, pred::NE, enabled, zero);
+                let observed = self.m.bin(block, Bin::And, found, enabled);
+                let generation = word(self, row, 3);
+                // Word zero holds the miss status and is always resident.
+                // An unarmed lookup or miss ORs zero into that same word.
+                let offset = self.m.bin(block, Bin::Shl, row_index, bit);
+                (self.m.select(block, observed, offset, zero), self.m.select(block, observed, generation, zero))
+            });
+            return (index_or_slot, Some(SparseCheck { miss, encoded, provenance }));
         }
         (unchecked, None)
     }

@@ -210,7 +210,8 @@ pub(crate) fn rejected(slot: usize, desc: *const u8) -> bool {
         let vertex_hash = record43_hash(part(5), true, read_memory);
         tracing::info!(
             slot = op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
-            root = format_args!("{root:#x}"), ?sizes, vertex_absent, pixel_absent, ?vertex_hash, ?pixel_hash,
+            root = format_args!("{root:#x}"), root_checksum = ?crate::root::checksum(root as This),
+            ?sizes, vertex_absent, pixel_absent, ?vertex_hash, ?pixel_hash,
             "loose PSO rejected"
         );
     } else {
@@ -293,6 +294,7 @@ impl Created {
         tracing::info!(
             slot = event.op.slot(), seq = event.seq, ordinal = event.ordinal, thread = ?std::thread::current().id(),
             root = format_args!("{root:#x}"), pipeline = format_args!("{pipeline:#x}"),
+            root_checksum = ?crate::root::checksum(root as This),
             result = format_args!("0x{:08x}", result as u32), stage_count,
             dxbc = ?shaders.dxbc, compute_dxbc_hash = ?shaders.compute_dxbc_hash, "container PSO creation"
         );

@@ -234,7 +234,7 @@ impl Module {
                 match self.tags.get(&i) {
                     Some(Tag::Guard) => c.counts[k("guard_select")] += 1,
                     Some(Tag::Clamp) => c.counts[k("clamp")] += 1,
-                    Some(Tag::SparseTexture(_) | Tag::TypedByView | Tag::ActiveLaneRead) => {},
+                    Some(Tag::SparseTexture(_) | Tag::TypedByView | Tag::ActiveLaneRead | Tag::PartitionedTextureIndex) => {},
                     Some(Tag::Counter) => c.counts[k("loop_counter")] += 1,
                     None => {}
                 }

@@ -410,6 +410,13 @@ struct RecordingAssets {
     state: std::sync::Mutex<crate::draw::State>,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn fixture_segment(host: crate::host::HostList) -> Detached {
+    Detached::new(host, std::sync::Arc::new(RecordingAssets {
+        _uploads: SharedUploads::default(), state: Default::default(),
+    }))
+}
+
 #[cfg(windows)]
 impl Detached {
     #[expect(clippy::arc_with_non_send_sync, reason = "The native segment retains Weak references and its handoff obeys the existing scheduler contract")]
@@ -425,6 +432,10 @@ impl Detached {
 
     pub(crate) fn mesh_continuation(&self) -> Option<&MeshContinuation> {
         self.continuation.as_deref()
+    }
+
+    pub(crate) fn shares_recording(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.recording.assets, &other.recording.assets)
     }
 
     fn for_execution(mut self) -> Self {
@@ -494,7 +505,15 @@ impl Detached {
 /// leases to every segment and to the upload arena shared by those segments.
 #[cfg(windows)]
 #[derive(Clone)]
-struct RecordedVersion(Vec<(Vec<ValueWait>, Detached)>);
+struct RecordedVersion(std::sync::Arc<Vec<(Vec<ValueWait>, Detached)>>);
+
+#[cfg(windows)]
+impl RecordedVersion {
+    #[expect(clippy::arc_with_non_send_sync, reason = "The version is published under the list's version lock and its detached segments follow the queue handoff contract")]
+    fn new(segments: Vec<(Vec<ValueWait>, Detached)>) -> Self {
+        Self(std::sync::Arc::new(segments))
+    }
+}
 
 #[cfg(windows)]
 pub(crate) struct OpenSubmission {
@@ -514,9 +533,16 @@ impl OpenSubmission {
         queue.1 || !queue.0.is_empty()
     }
 
-    pub(crate) fn take(&self) -> (Vec<(Vec<ValueWait>, Detached)>, bool) {
+    fn take(&self) -> (Vec<(Vec<ValueWait>, Detached)>, bool) {
         let mut queue = self.ready.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut queue.0), queue.1)
+    }
+
+    pub(crate) fn take_parts(&self) -> (Parts, bool) {
+        let (segments, closed) = self.take();
+        // A published prefix can have been made before the next section of
+        // this open list was recorded. Preserve its native issue boundary.
+        (submission_parts(segments, true), closed)
     }
 
     pub(crate) fn kickoff(&self) {
@@ -622,7 +648,7 @@ fn publish_open(list: &mut List, open: &OpenSubmission, seal_current: bool, endi
     list.published.extend_from_slice(&segments);
     if ending {
         *list.submitted_version.get_mut().unwrap_or_else(|e| e.into_inner()) =
-            Some(RecordedVersion(std::mem::take(&mut list.published)));
+            Some(RecordedVersion::new(std::mem::take(&mut list.published)));
         list.open = std::sync::Weak::new();
     }
     for (_, detached) in &mut segments {
@@ -727,9 +753,14 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
 /// Whether host lists that have run are used again (on by default;
 /// `XORCIST_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
-fn pools() -> bool {
+pub(crate) fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("XORCIST_LIST_POOL").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+pub(crate) fn reuse_selector_segments() -> bool {
+    crate::toggled!("XORCIST_SELECTOR_SEGMENT_REUSE")
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -860,15 +891,34 @@ impl Landed {
 #[test]
 #[ignore = "requires a physical Direct D3D12 adapter"]
 fn direct_fence_releases_descriptors_independently_of_allocator_parking() -> anyhow::Result<()> {
+    fence_releases_descriptors(crate::console::Console::SeriesX, false)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires a physical Direct D3D12 adapter"]
+fn direct_series_s_fence_releases_descriptors_independently_of_allocator_parking() -> anyhow::Result<()> {
+    fence_releases_descriptors(crate::console::Console::SeriesS, false)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires D3D12 and XORCIST_THIN=1 without RAW twins in a separate process"]
+fn thin_series_s_uses_the_same_descriptor_pool_and_fence_lifetime() -> anyhow::Result<()> {
+    fence_releases_descriptors(crate::console::Console::SeriesS, true)
+}
+
+#[cfg(all(test, windows))]
+fn fence_releases_descriptors(console: crate::console::Console, thin_recording: bool) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use crate::descriptor::{self, SparseSlots, TableRecord, View};
     use std::sync::Arc;
 
-    crate::console::set(crate::console::Console::SeriesX);
-    ensure!(!thin::on());
+    crate::console::set(console);
+    ensure!(thin::on() == thin_recording, "unexpected recording mode");
     let host = crate::host::host().context("D3D12 host")?;
     let (adapter, software) = host.adapter_name().context("adapter")?;
-    ensure!(!software);
+    ensure!(thin_recording || !software);
     let (guest, handle) = descriptor::test_view_heap(2);
     let heap = descriptor::heap(guest);
     let native = heap.host().context("descriptor heap")?;
@@ -881,7 +931,10 @@ fn direct_fence_releases_descriptors_independently_of_allocator_parking() -> any
     let view = descriptor::view(handle).context("guest CBV")?;
     assert_eq!(view, View::Constant(gpu, 256));
     let stamp = descriptor::record_at(handle).context("guest generation")?;
-    let remaining = native.dynamic_table(capacity - 1).context("reserve the rest of the pool")?;
+    let remaining_count = capacity.checked_sub(259).context("room for table and selector")?;
+    let remaining = native.dynamic_table(remaining_count).context("reserve the rest of the pool")?;
+    let table = native.dynamic_table(258).context("reserve the 258-slot table")?;
+    assert_eq!(table, remaining + remaining_count);
     let (lease, slot) = SparseSlots::reserve(heap, 1).context("last descriptor slot")?;
     native.constant_at(slot, &buffer, gpu, 256);
     let row = TableRecord::retain_sparse(heap, handle, &view, stamp, Arc::new(lease), Some(&buffer))
@@ -919,13 +972,14 @@ fn direct_fence_releases_descriptors_independently_of_allocator_parking() -> any
     let (reused, index) = SparseSlots::reserve(heap, 1).context("reallocate the retired slot")?;
     assert_eq!(slot, index);
     drop(reused);
-    native.release(native.id(), remaining, capacity - 1, true);
+    native.release(native.id(), table, 258, true);
+    native.release(native.id(), remaining, remaining_count, true);
     assert_eq!(native.free_dynamic(), capacity);
     first.recycle();
     second.recycle();
     descriptor::test_release_heap(guest);
     ensure!(host.log_messages().is_none(), "D3D12 descriptor retirement produced debug messages");
-    eprintln!("{adapter}: reused the last slot of {capacity} after the final Direct fence");
+    eprintln!("{adapter}, {}, Thin={thin_recording}: reused the last slot of {capacity} after the final native fence", console.name());
     Ok(())
 }
 
@@ -1033,7 +1087,7 @@ void main() { output[0] = value; }
     host_list.changed_something();
     assert_eq!(close(guest_this), S_OK);
     let version = submitted_version(guest_this).context("guest recorded version")?;
-    let mut execution = version.0.into_iter().next().context("guest segment")?.1;
+    let mut execution = version.0.first().context("guest segment")?.1.clone();
     // SAFETY: fresh fences on the live D3D12 device.
     let (gate, done): (ID3D12Fence, ID3D12Fence) = unsafe {
         (host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?)
@@ -1153,9 +1207,7 @@ fn recycle_host(host: crate::host::HostList) {
         return;
     }
     if host.has_shared_allocator() {
-        // Reset through an individual segment would also erase its siblings.
-        // The last recording reference releases the group's native allocator.
-        host.recycle_read_backs();
+        host.recycle_selector_segment();
         return;
     }
     if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
@@ -1290,7 +1342,11 @@ fn cut_after(this: This, wait: ValueWait, continuation: Option<std::sync::Arc<Me
 /// The remaining commands stay behind this private wait until capture stops.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn finish_pixel_probe_recording(this: This) {
-    let Some(list) = host_list_held(this) else { return };
+    // SAFETY: this is a guest command list, or null. A probe ticket is
+    // recorded on an existing native list.
+    let existing = unsafe { this.cast::<List>().as_ref() }.and_then(List::host);
+    let list = if reuse_selector_segments() { existing } else { host_list_held(this) };
+    let Some(list) = list else { return };
     let Some(token) = crate::pixel_probe::take_terminal(list) else { return };
     if !crate::queue::cuts() {
         crate::host::fail(format_args!("pixel probe requires command lists segmented at memory waits"));
@@ -1315,19 +1371,24 @@ fn finish_pixel_probe_recording(this: This) {
 
 #[cfg(windows)]
 fn draw_with_conditional_depth(this: This, method: &'static str, draw: DrawCall) {
+    let fresh_tail = fresh_selector_tail(this);
     let Some(list) = recording_list(this) else { return };
     let mut snapshot = None;
     with_state_on(Some(list), this, method, |list, state| {
+        #[cfg(feature = "diagnostics")]
+        crate::draw::closed::begin(state, matches!(draw, DrawCall::Mesh(_)), false);
         snapshot = state.prepare_conditional_depth(list);
         if snapshot.is_none() {
-            state.bindless_checkpoint = state.checkpoint_draw(matches!(draw, DrawCall::Mesh(_)));
+            state.bindless_checkpoint = crate::draw::State::checkpoint_draw();
             state.bindless_cut = state.bindless_checkpoint;
             draw.record(list, state);
             state.bindless_checkpoint = false;
             state.bindless_cut = false;
         }
+        #[cfg(feature = "diagnostics")]
+        { state.closed_measure_kind = None; }
     });
-    if seal_bindless_snapshot(this, list, draw) {
+    if seal_bindless_snapshot(this, list, draw, fresh_tail) {
         return;
     }
     if let Some(snapshot) = &snapshot {
@@ -1364,11 +1425,25 @@ enum DrawCall {
         address: u64,
         count: Option<u64>,
         resources: [usize; 2],
+        #[cfg(feature = "diagnostics")]
+        signature_kind: u32,
     },
 }
 
 #[cfg(windows)]
 impl DrawCall {
+    #[cfg(feature = "diagnostics")]
+    fn profile_arguments(self) -> (&'static str, [u32; 5]) {
+        match self {
+            Self::Draw { count, instances, first, first_instance } => ("draw", [count, instances, first, 0, first_instance]),
+            Self::Indexed { count, instances, first, base, first_instance } =>
+                ("indexed", [count, instances, first, base as u32, first_instance]),
+            Self::Mesh([x, y, z]) => ("mesh", [x, y, z, 0, 0]),
+            Self::Indirect { layout: (kind, stride, count), count: counter, .. } =>
+                ("indirect", [kind, stride, count, u32::from(counter.is_some()), 0]),
+        }
+    }
+
     fn record(self, list: &crate::host::HostList, state: &mut crate::draw::State) {
         match self {
             Self::Draw { count, instances, first, first_instance } =>
@@ -1398,6 +1473,37 @@ pub(crate) struct PendingMesh {
     selector_stages: Vec<crate::bindless_snapshot::SelectorStage>,
     call: DrawCall,
     objects: Vec<usize>,
+    #[cfg(feature = "diagnostics")]
+    trace_record: Option<TraceRecording>,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+struct TraceRecording {
+    id: u64,
+    executions: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+impl TraceRecording {
+    fn new() -> Option<Self> {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        crate::asked_for!("XORCIST_EXECUTION_TRACE").then(|| Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed), executions: AtomicU64::new(0),
+        })
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+struct TracedExecution {
+    id: u64,
+    occurrence: u64,
+    queue: usize,
+    call: DrawCall,
+    root: Option<String>,
+    selectors: blake3::Hash,
+    leases: blake3::Hash,
+    selector_work: [usize; 6],
 }
 
 #[cfg(windows)]
@@ -1419,52 +1525,201 @@ impl MeshContinuation {
     }
 
     pub(crate) fn execute(&self, host: &crate::host::Host, guest: usize) {
+        self.issue(host, guest, |_| None).finish();
+    }
+
+    pub(crate) fn issue(
+        &self, host: &crate::host::Host, guest: usize,
+        take_snapshot: impl FnOnce(&crate::host::HostList) -> Option<Detached>,
+    ) -> MeshRetirement {
         match self {
-            Self::Draw(draw) => draw.execute(host, guest),
+            Self::Draw(draw) => draw.issue(host, guest, take_snapshot),
             Self::Refuse(reason) => crate::host::fail(format_args!("{reason}")),
         }
     }
 }
 
 #[cfg(windows)]
+thread_local! {
+    static BYTE_ATOMIC_SCRATCH: std::cell::RefCell<Option<crate::byte_texture::Scratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(windows)]
 impl PendingMesh {
-    fn execute(&self, host: &crate::host::Host, guest: usize) {
+    fn issue(
+        &self, host: &crate::host::Host, guest: usize,
+        take_snapshot: impl FnOnce(&crate::host::HostList) -> Option<Detached>,
+    ) -> MeshRetirement {
+        #[cfg(feature = "diagnostics")]
+        let mut profile = crate::bindless_snapshot::profile_mode().map(|_| [std::time::Instant::now(); 6]);
+        let mut span = crate::timeline::span("selector.prefix-proof");
         let mut proof = self.snapshot.take_proof().unwrap_or_else(||
             crate::host::fail(format_args!("mesh continuation has no completed selector snapshot")));
         let submission = proof.submission();
         let mut state = self.bindings.lock().unwrap_or_else(|e| e.into_inner()).draw_bindings();
+        span.next("selector.resolve-chain");
         if !self.selector_stages.is_empty() {
             crate::bindless_snapshot::resolve_mesh_chain(host, guest, &mut proof, &self.selector_stages, state.selector_heap())
                 .unwrap_or_else(|| crate::host::fail(format_args!(
                     "could not resolve dependent mesh selectors after submission {submission}")));
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(times) = &mut profile { times[1] = std::time::Instant::now(); }
+        span.next("selector.record-guard");
         let list = direct_helper(host).unwrap_or_else(|error|
             crate::host::fail(format_args!("could not allocate mesh continuation: {error}")));
         state.bindless_guard = Some(crate::bindless_snapshot::Guard::record(&list, &proof)
             .unwrap_or_else(|| crate::host::fail(format_args!("could not record mesh selector verification"))));
+        #[cfg(feature = "diagnostics")]
+        if let Some(times) = &mut profile { times[2] = std::time::Instant::now(); }
+        span.next("selector.record-draw");
         state.bindless_proof = Some(proof);
+        if let Some((extent, texture)) = BYTE_ATOMIC_SCRATCH.take() {
+            list.recycle_byte_atomic_scratch(extent, texture);
+        }
         state.replay(&list);
         self.call.record(&list, &mut state);
+        #[cfg(feature = "diagnostics")]
+        if let Some(times) = &mut profile { times[3] = std::time::Instant::now(); }
+        span.next("selector.check-consumed");
         let sources = state.take_selector_sources();
         let proof = state.bindless_proof.take().expect("protected mesh selector proof");
         if !proof.consumed_by(&sources) {
             crate::host::fail(format_args!("protected mesh draw did not consume its selector proof"));
         }
-        list.retain_mesh_proof(proof, sources);
+        #[cfg(feature = "diagnostics")]
+        let traced = self.trace_record.as_ref().map(|record| {
+            let (selectors, leases) = proof.rounds.execution_digests();
+            TracedExecution { id: record.id, occurrence: record.executions.fetch_add(1, Ordering::Relaxed),
+                queue: guest, call: self.call, root: state.trace_graphics_root(), selectors, leases,
+                selector_work: proof.mixed_timeline() }
+        });
+        list.retain_mesh_proof(proof.rounds, sources);
         let guard = state.bindless_guard.as_ref().expect("protected mesh predicate");
         guard.record_result(&list);
+        let scratch = list.park_byte_atomic_scratch();
         list.close();
-        host.execute_sync_direct(&list, Some(guest));
+        span.next("selector.submit-draw");
+        #[cfg(feature = "diagnostics")]
+        if let Some(times) = &mut profile { times[4] = std::time::Instant::now(); }
+        let batch_prefix = crate::asked_for!("XORCIST_BINDLESS_BATCH_PREFIX");
+        let tracked = batch_prefix && state.can_share_guarded_graphics_fence();
+        if batch_prefix && !tracked {
+            crate::queue::selector_batch_refused("guarded pipeline side effects");
+        }
+        let next = tracked.then(|| take_snapshot(&list)).flatten();
+        let joined_prefix = next.is_some();
+        let can_pipeline = tracked && !joined_prefix && list.can_pipeline_selector_prefix();
+        let recording = host.issue_checked_direct_and_snapshot(vec![list], Some(guest), next);
+        MeshRetirement {
+            #[cfg(feature = "diagnostics")]
+            traced: traced.map(|trace| (trace, recording.submission_number())),
+            recording, state, scratch, submission,
+            joined_prefix, can_pipeline,
+            #[cfg(feature = "diagnostics")]
+            pipelined_prefix: None,
+            #[cfg(feature = "diagnostics")]
+            profile: profile.map(|times| (self.call, times)),
+        }
+    }
+}
+
+/// A checked guest FIFO entry retains its Draw state and scratch while the
+/// relay owns the native recording. It is the only entry allowed to release
+/// successors after reading the predicate and sparse lookup status.
+#[cfg(windows)]
+pub(crate) struct MeshRetirement {
+    recording: crate::host::DirectRetirement,
+    state: crate::draw::State,
+    scratch: Option<crate::byte_texture::Scratch>,
+    submission: u64,
+    joined_prefix: bool,
+    can_pipeline: bool,
+    #[cfg(feature = "diagnostics")]
+    pipelined_prefix: Option<u64>,
+    #[cfg(feature = "diagnostics")]
+    profile: Option<(DrawCall, [std::time::Instant; 6])>,
+    #[cfg(feature = "diagnostics")]
+    traced: Option<(TracedExecution, Option<u64>)>,
+}
+
+#[cfg(windows)]
+impl MeshRetirement {
+    pub(crate) fn shared_submission(&self) -> Option<u64> {
+        self.joined_prefix.then(|| self.recording.submission_number()).flatten()
+    }
+
+    pub(crate) fn can_pipeline(&self) -> bool { self.can_pipeline }
+
+    pub(crate) fn note_pipelined_prefix(&mut self, submission: u64) {
+        #[cfg(feature = "diagnostics")]
+        { self.pipelined_prefix = (submission != 0).then_some(submission); }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = submission;
+    }
+
+    pub(crate) fn ready(&mut self) -> bool {
+        self.recording.ready()
+    }
+
+    pub(crate) fn finish(mut self) {
+        let _span = crate::timeline::span("selector.retire-draw");
+        let submission = self.submission;
+        let list = self.recording.wait().pop()
+            .expect("checked Direct returned the protected draw");
+        let guard = self.state.bindless_guard.take().expect("protected mesh predicate");
         if !guard.matched() {
             crate::host::fail(format_args!("mesh selector changed after snapshot submission {submission}"));
         }
+        #[cfg(feature = "diagnostics")]
+        guard.report_sparse_provenance(submission);
         if let Some((index, dimension)) = guard.missing_sparse_texture() {
             if index == u32::MAX {
                 crate::host::fail(format_args!("draw selected a sparse texture descriptor outside the addressable heap range, submission {submission}"));
             }
             #[cfg(feature = "diagnostics")]
-            list.report_sparse_miss(index);
+            {
+                list.report_sparse_miss(index);
+                crate::descriptor::host::view_history::report(index);
+                tracing::warn!(index, slot = %crate::descriptor::host::slot_story(index), "sparse texture slot at completion");
+            }
             crate::host::fail(format_args!("draw selected an unresolved sparse {dimension} descriptor at heap index {index}, submission {submission}"));
+        }
+        #[cfg(feature = "diagnostics")]
+        guard.report_residency(submission);
+        guard.publish_resident_tables();
+        guard.recycle_result();
+        BYTE_ATOMIC_SCRATCH.set(self.scratch);
+        #[cfg(feature = "diagnostics")]
+        if let Some((trace, checked)) = self.traced {
+            let (kind, args) = trace.call.profile_arguments();
+            let (argument, counter, signature) = match trace.call {
+                DrawCall::Indirect { address, count, signature_kind, .. } =>
+                    (Some(address), count, Some(signature_kind)),
+                _ => (None, None, None),
+            };
+            tracing::info!(target: "xorcist_gpu::execution_trace", frame = crate::frame::current(),
+                recording = trace.id, occurrence = trace.occurrence, queue = trace.queue,
+                prefix = submission, ?checked, kind, ?args, ?signature, ?argument, ?counter,
+                root = ?trace.root, pso = ?list.protected_pipeline_names(), selectors = %trace.selectors,
+                leases = %trace.leases, joined_prefix = usize::from(self.joined_prefix),
+                pipelined_prefix = ?self.pipelined_prefix,
+                conditional_jobs = trace.selector_work[0], conditional_words = trace.selector_work[1],
+                selector_helper_submissions = trace.selector_work[2], selector_helper_readbacks = trace.selector_work[3],
+                selector_elided_submissions = trace.selector_work[4], selector_elided_readbacks = trace.selector_work[5],
+                "protected execution retired");
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some((call, mut times)) = self.profile {
+            times[5] = std::time::Instant::now();
+            let [start, chain, guard, record, submit, end] = times;
+            let (kind, args) = call.profile_arguments();
+            tracing::info!(target: "xorcist_gpu::protected_profile", submission, kind, ?args,
+                pso = %list.protected_pipeline_names(), frame = crate::frame::current(),
+                chain_us = (chain - start).as_micros(), guard_us = (guard - chain).as_micros(),
+                record_us = (record - guard).as_micros(), close_us = (submit - record).as_micros(),
+                retire_us = (end - submit).as_micros(), "protected Draw profile");
         }
         recycle_direct_helper(list);
         tracing::debug!(target: "xorcist_gpu::htile_binding", submission, "retired bindless draw continuation");
@@ -1472,10 +1727,19 @@ impl PendingMesh {
 }
 
 #[cfg(windows)]
-fn seal_bindless_snapshot(this: This, list: &crate::host::HostList, call: DrawCall) -> bool {
+fn fresh_selector_tail(this: This) -> bool {
+    // SAFETY: the title's recording entry points pass one of our lists.
+    unsafe { this.cast::<List>().as_ref() }.is_some_and(|list| {
+        list.replay_tail && list.host().is_none() && list.open.strong_count() == 0
+    })
+}
+
+#[cfg(windows)]
+fn seal_bindless_snapshot(this: This, list: &crate::host::HostList, call: DrawCall, fresh_tail: bool) -> bool {
     let continuation = if let Some(reason) = list.take_mesh_refusal() {
         MeshContinuation::Refuse(reason)
     } else if let Some(snapshot) = list.bindless_recording() {
+        if fresh_tail { list.mark_private_selector_tail(); }
         let mut bindings = None;
         with_state_on(Some(list), this, "bindless draw bindings", |_, state| {
             bindings = Some((state.draw_bindings(), state.take_selector_stages()));
@@ -1490,6 +1754,8 @@ fn seal_bindless_snapshot(this: This, list: &crate::host::HostList, call: DrawCa
         }
         MeshContinuation::Draw(Box::new(PendingMesh {
             snapshot, bindings: std::sync::Mutex::new(bindings), selector_stages, call, objects,
+            #[cfg(feature = "diagnostics")]
+            trace_record: TraceRecording::new(),
         }))
     } else {
         return false;
@@ -1571,7 +1837,7 @@ fn submitted_version(this: This) -> Option<RecordedVersion> {
         part.detach_into(&mut segments, &assets);
     }
     segments.extend(host.map(|host| (gate, Detached::new(host, assets))));
-    let sealed = RecordedVersion(segments);
+    let sealed = RecordedVersion::new(segments);
     *version = Some(sealed.clone());
     Some(sealed)
 }
@@ -1579,24 +1845,29 @@ fn submitted_version(this: This) -> Option<RecordedVersion> {
 /// Expand each execution in FIFO, including a repeated list with waits.
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    for version in lists.iter().filter_map(|&list| submitted_version(list)) {
-        for (waits, detached) in version.0 {
-            if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
-            }
-            let continuation = detached.mesh_continuation().is_some();
-            let (_, taken, order) = parts.last_mut().unwrap();
-            order.push(taken.len());
-            taken.push(detached.for_execution());
-            if continuation {
-                // A logical turn executes on its own, including when its
-                // guest recording ends at the turn and has no native tail.
-                parts.push((Vec::new(), Vec::new(), Vec::new()));
-            }
+    let segments = lists.iter().filter_map(|&list| submitted_version(list))
+        .flat_map(|version| (0..version.0.len()).map(move |index| version.0[index].clone()))
+        .map(|(waits, list)| (waits, list.for_execution()));
+    submission_parts(segments, false)
+}
+
+/// A checked continuation occupies its own guest queue turn. It can only
+/// publish its successors after retiring the GPU predicate and sparse status.
+#[cfg(windows)]
+fn submission_parts(segments: impl IntoIterator<Item = (Vec<ValueWait>, Detached)>, preserve_boundaries: bool) -> Parts {
+    let mut parts: Parts = Vec::new();
+    let mut extend_native = false;
+    for (waits, segment) in segments {
+        let checked = segment.mesh_continuation().is_some();
+        if extend_native && !checked && waits.is_empty() {
+            let (_, lists, order) = parts.last_mut().expect("there is a preceding native part");
+            order.push(lists.len());
+            lists.push(segment);
+        } else {
+            parts.push((waits, vec![segment], vec![0]));
         }
+        extend_native = !checked && !preserve_boundaries;
     }
-    parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
 }
 
@@ -1605,9 +1876,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken = Vec::with_capacity(lists.len());
     for version in lists.iter().filter_map(|&list| submitted_version(list)) {
-        for (waits, detached) in version.0 {
+        for (waits, detached) in version.0.iter() {
             assert!(waits.is_empty(), "commands with internal waits require the segmented queue path");
-            taken.push(detached.for_execution());
+            taken.push(detached.clone().for_execution());
         }
     }
     let order = (0..taken.len()).collect();
@@ -1881,7 +2152,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
         list.replay_tail = false;
         if let Some(version) = list.submitted_version.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            let segments: Vec<_> = version.0.into_iter().map(|(_, segment)| segment).collect();
+            let segments: Vec<_> = std::sync::Arc::unwrap_or_clone(version.0).into_iter().map(|(_, segment)| segment).collect();
             let order: Vec<_> = (0..segments.len()).collect();
             recycle(segments, &order);
         }
@@ -4520,6 +4791,8 @@ extern "system" fn clear_dsv(
         let Some(record) = crate::descriptor::dsv_record(handle) else {
             return clear_lost(4, handle, std::ptr::null());
         };
+        #[cfg(feature = "diagnostics")]
+        crate::resource::trace_depth_view(record.resource, handle, "ClearDepthStencilView");
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -4579,8 +4852,8 @@ extern "system" fn clear_dsv(
                         list.publish_physical_d16_srv(host, record.resource, &planes[0], range.clone(), clear_depth)
                             .unwrap_or_else(|error| crate::host::fail(format_args!("physical D16 depth clear publication: {error}")));
                     }
-                    list.note_physical_depth_producer(native, range, [clear_depth.filter(|_| !d16s8).map(|_| planes[0].source.clone()),
-                        clear_stencil.map(|_| planes[1].source.clone())]);
+                    list.note_depth_producer(native, range, [clear_depth.filter(|_| !d16s8).map(|_| planes[0].source.clone()),
+                        clear_stencil.map(|_| planes[1].source.clone())], crate::host::HtileEvidence::Verified);
                     return;
                 }
                 if flags == 2 && count == 0 && mip == 0 && slices == (0..1)
@@ -4638,6 +4911,9 @@ extern "system" fn clear_dsv(
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let dsv = host.dsv(texture, desc.as_ref());
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("ClearDepthStencilView resource={:#x} flags={flags:#x} depth={depth} stencil={stencil:#x} rects={count}",
+            record.resource as usize));
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -5497,7 +5773,7 @@ pub(crate) fn apply_shading_rate(host: &crate::host::HostList, rate: u32) {
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_binding, with_set_state, with_state};
+    use super::{List, Ordering, This, reuse_selector_segments, with_binding, with_set_state, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -5533,7 +5809,18 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_set_state(this, |list, s| s.set_stencil_ref(list, reference));
+        // SAFETY: this is a guest command list, or null.
+        let defer = unsafe { this.cast::<List>().as_ref() }.is_some_and(|list| {
+            reuse_selector_segments() && list.replay_tail && list.host().is_none()
+                && !list.closed.load(Ordering::Acquire)
+        });
+        if defer {
+            // Replay emits the current reference when the successor first
+            // records work. Until then only the guest state needs to change.
+            with_binding(this, |s| s.set_stencil_ref(None, reference));
+        } else {
+            with_set_state(this, |list, s| s.set_stencil_ref(Some(list), reference));
+        }
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_set_state(this, |list, s| s.set_depth_bounds(list, min, max));
@@ -5805,11 +6092,18 @@ extern "system" fn execute_indirect(
 ) {
     count_draw();
     #[cfg(windows)]
-    if max != 0 && let Some(list) = host_list_held(this) {
-        list.flush_mapped_depth();
+    if max != 0 {
+        // SAFETY: this is a guest command list, or null. An unmaterialized
+        // successor has no mapped-depth pass to flush.
+        let existing = unsafe { this.cast::<List>().as_ref() }.and_then(List::host);
+        let list = if reuse_selector_segments() { existing } else { host_list_held(this) };
+        if let Some(list) = list {
+            list.flush_mapped_depth();
+        }
     }
     #[cfg(windows)]
-    if let Some(list) = host_list_held(this)
+    if (!reuse_selector_segments() || is_native_compute_list(this))
+        && let Some(list) = host_list_held(this)
         && list.is_native_compute()
     {
         let dispatch = crate::signature::dispatch(signature)
@@ -5857,28 +6151,31 @@ extern "system" fn execute_indirect(
         .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     let mut ran = false;
     #[cfg(windows)]
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let ([[guest_kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let kind = if *guest_kind == DISPATCH_SINGLE { DISPATCH } else { *guest_kind };
+        let fresh_tail = fresh_selector_tail(this);
         let list = host_list_held(this);
         with_state_on(list, this, "execute_indirect", |list, s| {
-            s.bindless_checkpoint = match kind {
-                10 => s.checkpoint_draw(true),
-                0 | 1 => s.checkpoint_draw(false),
-                _ => false,
-            };
+            #[cfg(feature = "diagnostics")]
+            if matches!(kind, 0 | 1 | 10) { crate::draw::closed::begin(s, false, true); }
+            s.bindless_checkpoint = matches!(kind, 0 | 1 | 10) && crate::draw::State::checkpoint_draw();
             s.bindless_cut = s.bindless_checkpoint;
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             s.bindless_checkpoint = false;
             s.bindless_cut = false;
+            #[cfg(feature = "diagnostics")]
+            { s.closed_measure_kind = None; }
         });
         if list.is_some_and(|list| seal_bindless_snapshot(this, list, DrawCall::Indirect {
             layout: (kind, stride, max), address, count: counter,
             resources: [arguments as usize, count as usize],
-        })) {
+            #[cfg(feature = "diagnostics")]
+            signature_kind: *guest_kind,
+        }, fresh_tail)) {
             return;
         }
     } else {
@@ -6283,7 +6580,7 @@ struct TitleBufferBarrier {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct TitleTextureBarrier {
+pub(crate) struct TitleTextureBarrier {
     sync_before: u32,
     sync_after: u32,
     access_before: u32,
@@ -6308,7 +6605,7 @@ const _: () = {
 /// `kind`: 0 = legacy-narrowed global, 1 = texture UAV, 2 = shadow buffer,
 /// 3 = exact native buffer, 4 = exact global scope, 5 = physical depth layout,
 /// 6 = physical depth discard, 7/8 = layout of physical depth/stencil plane,
-/// 9 = private depth discard.
+/// 9 = private depth discard, 10 = logical depth to shader read.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct CompactBarrier {
@@ -6326,6 +6623,8 @@ pub(crate) enum PackedGroups {
     Global,
     Narrow(Vec<CompactBarrier>),
     Invalid(&'static str),
+    #[cfg(windows)]
+    PhysicalHtile(TitleTextureBarrier),
 }
 
 /// Whether a legacy buffer state transition involves a write state or `COMMON`
@@ -6458,6 +6757,9 @@ fn push_scoped_global(out: &mut Vec<CompactBarrier>, sync_before: u32, sync_afte
 enum PhysicalDepthScope { Undefined, Write, DepthRead, ShaderRead, CombinedRead, CopySource }
 
 #[cfg(windows)]
+const LOGICAL_DEPTH_SHADER_READ: u32 = 10;
+
+#[cfg(windows)]
 impl PhysicalDepthScope {
     fn from_barrier(layout: u32, sync: u32, access: u32) -> Option<Self> {
         Some(match (layout, sync, access) {
@@ -6480,6 +6782,12 @@ impl PhysicalDepthScope {
                 Some(CombinedRead) => b.sync_after == 0x1020,
                 _ => false,
             }
+    }
+
+    fn full_write_to_shader_read(b: TitleTextureBarrier) -> bool {
+        b.flags == 0 && b.subresources[0] == u32::MAX && b.subresources[1] == 0
+            && Self::from_barrier(b.layout_before, b.sync_before, b.access_before) == Some(Self::Write)
+            && Self::from_barrier(b.layout_after, b.sync_after, b.access_after) == Some(Self::ShaderRead)
     }
 
     fn barrier_kind(b: TitleTextureBarrier) -> Option<u32> {
@@ -6575,6 +6883,30 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8, narrow: bool, c
                 for i in 0..group.num as usize {
                     // SAFETY: title passed `group.num` texture barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
+                    #[cfg(all(windows, feature = "diagnostics"))]
+                    if crate::resource::depth_ledger_address().is_some() && crate::resource::is_resource(b.resource)
+                        && crate::resource::mapped_htile(b.resource)
+                    {
+                        let address = crate::resource::gpu_address(b.resource);
+                        if crate::resource::depth_ledger_watched(address, 1) {
+                            tracing::info!(target: "xorcist_gpu::depth_ledger", address, object = ?b.resource, compute, narrow,
+                                before = b.layout_before, after = b.layout_after, b.sync_before, b.sync_after,
+                                b.access_before, b.access_after, b.flags, "guest depth barrier");
+                        }
+                    }
+                    #[cfg(windows)]
+                    if PhysicalDepthScope::full_write_to_shader_read(b) && crate::resource::private_logical_d16(b.resource) {
+                        if !narrow {
+                            return pack_barrier_groups(count, groups, true, compute);
+                        }
+                        physical_depth = true;
+                        out.push(CompactBarrier {
+                            kind: LOGICAL_DEPTH_SHADER_READ, sync_before: b.sync_before, sync_after: b.sync_after,
+                            access_before: b.access_before, access_after: b.access_after,
+                            group: g as u32, resource: b.resource,
+                        });
+                        continue;
+                    }
                     #[cfg(windows)]
                     if PhysicalDepthScope::full_discard(b) && crate::resource::private_depth(b.resource) {
                         if compute {
@@ -6607,12 +6939,7 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8, narrow: bool, c
                             });
                             continue;
                         }
-                        crate::resource::report_physical_htile(b.resource);
-                        crate::host::fail(format_args!(
-                            "Barrier texture transition requires physical HTile semantics: address={:#x} layout={:#x}->{:#x} sync={:#x}->{:#x} access={:#x}->{:#x} subresources={:?} flags={:#x}",
-                            crate::resource::gpu_address(b.resource), b.layout_before, b.layout_after,
-                            b.sync_before, b.sync_after, b.access_before, b.access_after, b.subresources, b.flags,
-                        ));
+                        return PackedGroups::PhysicalHtile(b);
                     }
                     other = true;
                     if !narrow {
@@ -6683,7 +7010,7 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8, narrow: bool, c
         }
     }
     if physical_depth && global {
-        PackedGroups::Invalid("physical depth layout transition mixed with an unclassified barrier")
+        PackedGroups::Invalid("depth layout transition mixed with an unclassified barrier")
     } else if native && other {
         PackedGroups::Invalid("native buffer barriers require a batch of exact buffer or global directives")
     } else if global || (!narrow && other) {
@@ -6892,18 +7219,39 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     // SAFETY: caller passes `count` valid `CompactBarrier` records from the thin tape or stack.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
     let mut pending = slice;
-    while let Some(index) = pending.iter().position(|barrier| matches!(barrier.kind, 6 | 9)) {
+    while let Some(index) = pending.iter().position(|barrier| matches!(barrier.kind, 6 | 9 | LOGICAL_DEPTH_SHADER_READ)) {
         let (before, tail) = pending.split_at(index);
         if !before.is_empty() {
             replay_narrow_barrier_slice(this, before);
         }
-        let (discard, after) = tail.split_first().expect("found a discard");
-        replay_depth_discard(this, *discard);
+        let (depth, after) = tail.split_first().expect("found a depth transition");
+        if depth.kind == LOGICAL_DEPTH_SHADER_READ {
+            replay_logical_depth_shader_read(this, depth.resource);
+        } else {
+            replay_depth_discard(this, *depth);
+        }
         pending = after;
     }
     if !pending.is_empty() {
         replay_narrow_barrier_slice(this, pending);
     }
+}
+
+#[cfg(windows)]
+fn replay_logical_depth_shader_read(this: This, resource: This) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    let Some(list) = recording_list(this) else { return };
+    if list.is_native_compute() || !crate::resource::private_logical_d16(resource) {
+        crate::host::fail(format_args!("logical D16 transition requires a Direct list and an opaque depth allocation"));
+    }
+    let texture = crate::resource::host_copy(resource).filter(|copy| !copy.mapped && copy.aliased_rt.is_none())
+        .unwrap_or_else(|| crate::host::fail(format_args!("logical D16 transition lost its native texture")));
+    let sync = |_: &crate::host::HostList, state: &mut crate::draw::State| state.synced();
+    with_state_on(Some(list), this, std::any::type_name_of_val(&sync), sync);
+    list.flush_mapped_depth();
+    list.flush_indirect();
+    list.leave_mesh();
+    ensure_texture_state(list, texture, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32);
 }
 
 #[cfg(windows)]
@@ -6935,6 +7283,8 @@ fn replay_depth_discard(this: This, barrier: CompactBarrier) {
         list.invalidate_physical_depth_producer(&activation.metadata);
     }
     ensure_state(list, resource, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("DepthStencilDiscard resource={:#x} serial={}", resource as usize, texture.serial));
     // SAFETY: the live Direct list names the entire depth/stencil texture in
     // DEPTH_WRITE. Both planes have undefined contents after activation.
     unsafe { list.list.DiscardResource(&texture.texture, None) };
@@ -6963,7 +7313,7 @@ fn replay_depth_discard(this: This, barrier: CompactBarrier) {
             list.publish_physical_d16_srv(host, resource, &planes[0], activation.metadata.clone(), None)
                 .unwrap_or_else(|error| crate::host::fail(format_args!("physical D16 depth DISCARD publication: {error}")));
         }
-        list.note_physical_depth_producer(texture, activation.metadata, published);
+        list.note_depth_producer(texture, activation.metadata, published, crate::host::HtileEvidence::Verified);
         tracing::debug!(address = format_args!("{:#x}", crate::resource::gpu_address(resource)), precision = ?activation.precision,
             float_depth = activation.float_depth, stencil = activation.stencil, native_planes = selected,
             "recorded physical HTile activation with discarded samples");
@@ -7351,6 +7701,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     }
                     PackedGroups::Global => {}
                     PackedGroups::Invalid(reason) => crate::host::fail(format_args!("Barrier: {reason}")),
+                    PackedGroups::PhysicalHtile(barrier) => {
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(list) = host_list_held(this) {
+                            list.report_recorded_depth_authorities(barrier.resource);
+                        }
+                        refuse_physical_htile_barrier(barrier);
+                    }
                 }
             } else if narrow {
                 crate::host::place::NARROW_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7373,6 +7730,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);
+}
+
+#[cfg(windows)]
+fn refuse_physical_htile_barrier(b: TitleTextureBarrier) -> ! {
+    crate::resource::report_physical_htile(b.resource);
+    crate::host::fail(format_args!(
+        "Barrier texture transition requires physical HTile semantics: address={:#x} layout={:#x}->{:#x} sync={:#x}->{:#x} access={:#x}->{:#x} subresources={:?} flags={:#x}",
+        crate::resource::gpu_address(b.resource), b.layout_before, b.layout_after,
+        b.sync_before, b.sync_after, b.access_before, b.access_after, b.subresources, b.flags,
+    ));
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -7672,8 +8039,12 @@ mod tests {
             };
             let draw = std::sync::Arc::new(MeshContinuation::Refuse("fixture never executes this turn".into()));
             assert!(cut_after(guest, wait, Some(draw.clone())));
+            state::stencil_ref(guest, 12);
+            state::stencil_ref(guest, 27);
+            let null = std::ptr::null();
+            execute_indirect(guest, null, 0, null, 0, null, 0);
             assert!(list.host().is_none(), "the logical turn must not allocate a native tail");
-            if let Some(open) = &open {
+            if let Some(open) = &open && !record_tail {
                 let (published, closed) = open.take();
                 assert!(!closed);
                 assert_eq!(published.len(), 2);
@@ -7684,6 +8055,15 @@ mod tests {
                 list.recording_host().context("native command after the selector turn")?;
             }
             assert_eq!(close(guest), S_OK);
+            if let Some(open) = &open && record_tail {
+                let (published, closed) = open.take_parts();
+                assert!(closed);
+                assert_eq!(published.len(), 3, "publishing the tail before the issuer polls must preserve the checked turn");
+                assert!(published.iter().all(|(_, lists, order)| lists.len() == 1 && order == &[0]));
+                assert!(published[0].1[0].mesh_continuation().is_none());
+                assert!(std::ptr::eq(published[1].1[0].mesh_continuation().unwrap(), draw.as_ref()));
+                assert!(published[2].1[0].mesh_continuation().is_none());
+            }
             let parts = detach_parts(&[guest]);
             assert_eq!(parts.len(), 2 + usize::from(record_tail));
             let prefix = &parts[0].1[0];
@@ -8978,6 +9358,153 @@ void main(uint i : SV_DispatchThreadID) {
     #[ignore = "requires native D3D12 depth/stencil planes and DXC"]
     fn committed_private_htile_supports_logical_depth_and_stencil() -> anyhow::Result<()> {
         run_depth_uav_clear(1)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires native Direct D3D12 and DXC"]
+    fn opaque_d16_barrier_preserves_depth_and_rejects_the_placed_contract() -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_TYPELESS,
+            DXGI_FORMAT_R16_UNORM, DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
+
+        let host = crate::host::host().context("native Direct adapter")?;
+        let _ = host.log_messages();
+        let null = std::ptr::null();
+        let iid = |g: windows::core::GUID| guid(g.data1, g.data2, g.data3, g.data4);
+        let (mut allocator, mut guest, mut depth) = (null, null, null);
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut guest), S_OK);
+        let props = [1u32, 0, 0, 0, 0];
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 16,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R16_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+        };
+        let clear = D3D12_CLEAR_VALUE { Format: DXGI_FORMAT_D16_UNORM,
+            Anonymous: D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 1.0, Stencil: 0 } } };
+        let resource_iid = iid(ID3D12Resource::IID);
+        assert_eq!(crate::resource::create_committed(null, props.as_ptr().cast(), 0, (&raw const desc).cast(),
+            0x10, (&raw const clear).cast(), &resource_iid, &mut depth), S_OK);
+        assert!(crate::resource::private_logical_d16(depth));
+        let texture = crate::resource::host_copy(depth).context("original opaque D16")?;
+        let released = crate::gpu_va::OrdinarySectionFixture::new(2);
+        let mut placed = null;
+        assert_eq!(crate::resource::create_at_address(null, released.address(0), (&raw const desc).cast(),
+            4, (&raw const clear).cast(), &resource_iid, &mut placed), S_OK);
+        assert!(crate::resource::mapped_htile(placed));
+        assert!(!crate::resource::private_logical_d16(placed));
+        let barrier = TitleTextureBarrier { sync_before: 0x20, sync_after: 0x1000,
+            access_before: 0x20, access_after: 0x80, layout_before: 4, layout_after: 6,
+            resource: depth, subresources: [u32::MAX, 0, 0, 0, 0, 0], flags: 0 };
+        assert!(PhysicalDepthScope::full_write_to_shader_read(barrier));
+        assert_eq!(PhysicalDepthScope::barrier_kind(TitleTextureBarrier { resource: placed, ..barrier }), None);
+
+        let views: ID3D12DescriptorHeap;
+        // SAFETY: the live device, private texture and descriptors remain
+        // live through the guest queue's fence.
+        unsafe {
+            views = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default()
+            })?;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R16_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1, ..Default::default()
+                } } };
+            host.device.CreateShaderResourceView(&texture.texture, Some(&srv), views.GetCPUDescriptorHandleForHeapStart());
+        }
+        let guest_depth = depth as usize;
+        assert!(external(guest, Box::new(move |list| {
+            ensure_state(list, guest_depth as This, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+            let host = crate::host::host().expect("test adapter");
+            let view = D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT_D16_UNORM,
+                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default() };
+            let dsv = host.dsv(&texture.texture, Some(&view));
+            let left = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 16 };
+            // SAFETY: the original texture is in DEPTH_WRITE and both clears fit it.
+            unsafe {
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 16384.0 / 65535.0, 0, Some(&[left]));
+            }
+            list.changed_something();
+            false
+        })));
+        let group = TitleBarrierGroup { kind: 1, num: 1, ptr: (&raw const barrier).cast() };
+        let groups = (&raw const group).cast();
+        let PackedGroups::Narrow(items) = pack_barrier_groups(1, groups, false, false) else { panic!("expected a native D16 transition") };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, LOGICAL_DEPTH_SHADER_READ);
+        slot::<extern "system" fn(This, u32, *const u8)>(guest, 0x490)(guest, 1, groups);
+
+        let shader = crate::hlsl::dxc_compile_for("opaque D16 SRV", r#"
+Texture2D<float> depth : register(t0);
+RWStructuredBuffer<uint> samples : register(u0);
+[RootSignature("DescriptorTable(SRV(t0)), UAV(u0)")]
+[numthreads(2, 1, 1)] void main(uint lane : SV_GroupIndex) {
+    samples[lane] = uint(round(depth.Load(int3(lane * 31, 15, 0)) * 65535));
+}
+"#, "main", "cs_6_0")?;
+        let output = host.uav_buffer_now(8).context("depth sample output")?;
+        let readback = host.read_back_buffer(8).context("depth sample readback")?;
+        let destination = readback.clone();
+        // SAFETY: the embedded root belongs to the shader compiled above.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root = host.device.CreateRootSignature(0, &shader)?;
+            let pso = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })?;
+            (root, pso)
+        };
+        assert!(external(guest, Box::new(move |list| {
+            // The guest Barrier is the only depth transition. This dispatch
+            // names its SRV directly and cannot silently repair its state.
+            // SAFETY: the retained resources, heap and pipeline are live.
+            unsafe {
+                let transition = crate::host::transition;
+                list.list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&destination, 0, &output, 0, 8);
+            }
+            list.keep(&output);
+            list.keep(&destination);
+            list.hold(Box::new((views, root, pso)));
+            list.changed_something();
+            false
+        })));
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(guest, 0x48)(guest), S_OK);
+        let (mut queue, mut fence) = (null, null);
+        assert_eq!(crate::queue::create(null, [0u32; 4].as_ptr().cast(), &iid(ID3D12CommandQueue::IID), &mut queue), S_OK);
+        assert_eq!(crate::fence::create(null, 0, 0, &iid(ID3D12Fence::IID), &mut fence), S_OK);
+        slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &guest);
+        assert_eq!(slot::<extern "system" fn(This, This, u64) -> HRESULT>(queue, crate::queue::signal_slot(queue))(queue, fence, 1), S_OK);
+        assert_eq!(slot::<extern "system" fn(This, u64, *mut std::ffi::c_void) -> HRESULT>(fence, 0x48)(fence, 1, std::ptr::null_mut()), S_OK);
+        // SAFETY: the fence retired the copy of the two depth samples.
+        let samples = unsafe {
+            let mut mapped = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut mapped))?;
+            let values = mapped.cast::<[u32; 2]>().read();
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+            values
+        };
+        assert_eq!(samples, [16384, 65535]);
+        for object in [guest, allocator, queue, fence, depth, placed] {
+            slot::<extern "system" fn(This) -> u32>(object, 0x10)(object);
+        }
+        ensure!(host.log_messages().is_none(), "D3D12 reported a depth barrier or lifetime error");
+        Ok(())
     }
 
     #[cfg(windows)]

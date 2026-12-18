@@ -12310,6 +12310,11 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     state.map.get(&key)?.shadow.clone()
 }
 
+#[cfg(feature = "diagnostics")]
+pub(crate) fn peek_exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    EXACT.map.read().unwrap_or_else(|e| e.into_inner()).get(&(address, len)).map(|(shadow, _)| shadow.clone())
+}
+
 /// All live host copies (title buffer shadows and loose windows) whose title
 /// address range overlaps `[address, address + len)`.
 pub(crate) fn peek_overlapping(address: u64, len: u64) -> Vec<Arc<Shadow>> {

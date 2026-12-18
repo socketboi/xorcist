@@ -1807,7 +1807,7 @@ mod tests {
 
     #[test]
     fn gen9_2d_tail_positions_match_the_sdk_layout() {
-        // XGComputeTexture2DLayout from Gen9 reference tooling devpctools.
+        // XGComputeTexture2DLayout from GDKX 261000 devpctools.
         let desc = Texture2dDesc {
             width: 257, height: 129, mips: 9, array: 3, format: 28,
             samples: 1, quality: 0, usage: 0, bind: 8, cpu_access: 0,

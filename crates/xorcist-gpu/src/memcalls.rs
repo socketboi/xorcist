@@ -1005,6 +1005,24 @@ pub mod sys {
         metered!(Api::VirtualQuery, 0, 0, unsafe { m::VirtualQuery(at, info, len) })
     }
 
+    /// Bounds of one private allocation, including its differently protected
+    /// pages. The caller still owns the mapping observation's lifetime.
+    #[track_caller]
+    pub(crate) fn private_allocation(at: usize) -> Option<(usize, usize)> {
+        let mut info = WIN32_MEMORY_REGION_INFORMATION::default();
+        // SAFETY: the handle names this process and the query writes to the matching output structure.
+        let valid = metered!(Api::VirtualQuery, 0, 0, unsafe {
+            m::QueryVirtualMemoryInformation(windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                at as *const _, MemoryRegionInfo, (&raw mut info).cast(), size_of_val(&info), std::ptr::null_mut())
+        });
+        // SAFETY: Flags is the integer representation of the region type bits.
+        let flags = unsafe { info.Anonymous.Flags };
+        if valid == 0 || flags & 0x1f != 1 { return None }
+        let base = info.AllocationBase as usize;
+        let end = base.checked_add(info.RegionSize)?;
+        (base <= at && at < end).then_some((base, end))
+    }
+
     #[track_caller]
     #[inline]
     pub unsafe fn VirtualQueryEx(process: HANDLE, at: *const c_void, info: *mut MEMORY_BASIC_INFORMATION, len: usize) -> usize {

@@ -465,7 +465,7 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// Proof for the actual raster producer and pixel pair when they use
     /// their translated bytecode and the pixel selector depends on a varying.
-    pub(crate) raster_bindless: Option<std::sync::OnceLock<Option<Vec<HeapRead>>>>,
+    pub(crate) raster_bindless: Option<std::sync::OnceLock<Arc<super::BindlessReadProof>>>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -493,28 +493,52 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    pub(crate) fn has_raster_bindless(&self) -> bool {
+        matches!(self.raster_bindless.as_ref().and_then(std::sync::OnceLock::get)
+            .and_then(|proof| proof.get()), Some(Some(_)))
+    }
+
     pub(crate) fn bindless_reads<'a>(&'a self, stage: &'a Stage) -> Option<&'a [HeapRead]> {
+        self.bindless_plan(stage).map(|plan| plan.reads())
+    }
+
+    pub(crate) fn bindless_plan<'a>(&'a self, stage: &'a Stage) -> Option<&'a Arc<bindless::HeapPlan>> {
         let translated = stage.translated();
-        let reads = stage.shader.bindless_reads(translated)?;
-        let Some(link) = &self.raster_bindless else { return Some(reads) };
-        if crate::list::thin::on() || !crate::pipeline::gpu_bounds_enabled()
-            || translated.host.stage != xorcist_shader::HwStage::Ps
-            || !reads.iter().any(HeapRead::needs_raster_bound)
+        let plan = stage.shader.bindless_plan(translated)?;
+        let Some(link) = &self.raster_bindless else { return Some(plan) };
+        if translated.host.stage != xorcist_shader::HwStage::Ps
+            || !plan.reads().iter().any(HeapRead::needs_raster_bound)
         {
-            return Some(reads);
+            return Some(plan);
         }
-        link.get_or_init(|| {
-            let producer = self.stages.first()?;
-            let mut bounds = producer.shader.with_emitted_context(||
-                bindless::raster_output_bounds(&producer.shader.container, &producer.translated().host))?;
+        let Some(producer) = self.stages.first() else { return Some(plan) };
+        let linked = link.get_or_init(|| translated.raster_link(&producer.shader));
+        linked.get_or_init(|| {
+            let _span = crate::timeline::span("bindless.prove-raster-link");
+            // The producer's bound belongs to its emitted shader. Distinct
+            // PSOs can reuse it before remapping fields for their own Pixel.
+            let mut bounds = producer.shader.raster_bounds(producer.translated())?.to_vec();
             if producer.translated().writes || translated.writes {
                 bounds = bounds.into_iter().filter_map(bindless::OutputBound::without_selector_reads).collect();
             }
             if bounds.is_empty() { return None }
             stage.shader.with_emitted_context(|| bindless::prove_linked(
                 &stage.shader.container, &translated.host, true, bounds,
-            ))
-        }).as_deref().or(Some(reads))
+            )).map(|reads| Arc::new(bindless::HeapPlan::new(reads)))
+        }).as_ref().or(Some(plan))
+    }
+
+    /// Analyse immutable shader bytecode while a used pipeline is prefetched.
+    /// Resource admission and ordered selector reads remain in the Draw.
+    pub(super) fn prepare_bindless_reads(&self) {
+        for stage in &self.stages {
+            let host = &stage.translated().host;
+            if bindless::uses_resource_heap(host) != Some(false)
+                && (!self.compute || host.root_srvs.contains(&xorcist_shader::emit::SLOT_STRIDES))
+            {
+                let _ = self.bindless_reads(stage);
+            }
+        }
     }
 
     /// A host pipeline for vertex and pixel shaders with the graphics
@@ -2009,6 +2033,8 @@ mod tests {
         let translated = std::sync::OnceLock::new();
         let _ = translated.set(Some(Translated {
             bindless_reads: std::sync::OnceLock::new(),
+            raster_bounds: std::sync::OnceLock::new(),
+            raster_links: std::sync::Mutex::default(),
             host: xorcist_shader::emit::HostShader {
                 ray_queries: Default::default(),
                 stage: hw,

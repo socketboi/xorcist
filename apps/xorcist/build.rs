@@ -62,8 +62,8 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "ProductName", "Xorcist\0"
-            VALUE "FileDescription", "Xorcist command-line application\0"
+            VALUE "ProductName", "xorcist\0"
+            VALUE "FileDescription", "xorcist command-line application\0"
             VALUE "FileVersion", "{version}\0"
             VALUE "ProductVersion", "{version}\0"
             VALUE "InternalName", "xorcist\0"

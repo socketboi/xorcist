@@ -137,7 +137,7 @@ pub(super) struct OrderedScratch {
 }
 
 impl OrderedScratch {
-    fn new(host: &Host, size: u64, shared_direct: bool) -> Option<Arc<Self>> {
+    pub(super) fn new(host: &Host, size: u64, shared_direct: bool) -> Option<Arc<Self>> {
         let bucket = uav_bucket_size(size);
         let exact = size.max(crate::ahead::SIZE).checked_next_multiple_of(crate::ahead::SIZE)?;
         let width = if shared_direct && serial_heap_preparation() { exact } else { bucket };

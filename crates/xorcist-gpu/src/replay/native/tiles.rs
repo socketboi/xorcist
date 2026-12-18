@@ -62,10 +62,15 @@ impl<'a> TilePlan<'a> {
                 _ => None,
             })).collect();
         for heap in frame.heaps.iter().filter(|heap| tile_heaps.contains(&heap.id)) {
+            // The runtime's physical tiles can be in either device-local
+            // memory or a write-back L0 pool. Replay preserves that heap;
+            // the imported CPU section remains a separate copy source.
+            let props = (D3D12_HEAP_TYPE(heap.props.kind), D3D12_CPU_PAGE_PROPERTY(heap.props.cpu),
+                D3D12_MEMORY_POOL(heap.props.pool));
             ensure!(heap.size > 0 && heap.size.is_multiple_of(TILE)
-                && heap.props.kind == D3D12_HEAP_TYPE_DEFAULT.0
-                && heap.props.cpu == D3D12_CPU_PAGE_PROPERTY_UNKNOWN.0
-                && heap.props.pool == D3D12_MEMORY_POOL_UNKNOWN.0
+                && matches!(props,
+                    (D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN)
+                    | (D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0))
                 && heap.flags == D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0,
                 "unsupported native tile heap {}", heap.id);
             ensure!(plan.heaps.insert(heap.id, heap).is_none(), "duplicate native tile heap {}", heap.id);

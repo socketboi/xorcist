@@ -1,4 +1,4 @@
-//! Gen9 reference tooling d3d12_root_signature_flags_xs and d3d12shader_xs.h permit
+//! GDKX 261000 d3d12_root_signature_flags_xs and d3d12shader_xs.h permit
 //! shader instructions to address the physical resource heap directly.
 //! Diagnostic replay uses the installed Windows DXC to prove the indices
 //! of the subset it can reconstruct. Root flags and DXIL remain untouched.

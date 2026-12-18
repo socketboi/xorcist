@@ -1,0 +1,102 @@
+diff --git a/crates/xorcist-gpu/src/list.rs b/crates/xorcist-gpu/src/list.rs
+index dc32da02..f7400085 100644
+--- a/crates/xorcist-gpu/src/list.rs
++++ b/crates/xorcist-gpu/src/list.rs
+@@ -2019,6 +2019,63 @@ unsafe fn twin_record(
+     }
+ }
+
++#[cfg(windows)]
++fn experimental_depth_copy(
++    list: &crate::host::HostList,
++    host: &crate::host::Host,
++    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    pairs: impl Iterator<Item = (u32, u32)>,
++) -> bool {
++    use windows::Win32::Graphics::Direct3D12::*;
++    if !cfg!(feature = "diagnostics") || !crate::asked_for!("XORCIST_EXPERIMENTAL_DEPTH_COPY_THROUGH_BUFFER") {
++        return false;
++    }
++    // SAFETY: both resources are retained by the recording.
++    let (source, target) = unsafe { (from.GetDesc(), to.GetDesc()) };
++    if !source.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++        || !target.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
++        || source.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || target.Dimension != source.Dimension
++        || source.Format != target.Format || source.SampleDesc.Count != 1 || target.SampleDesc.Count != 1
++        || (source.Width, source.Height, source.DepthOrArraySize, source.MipLevels)
++            != (target.Width, target.Height, target.DepthOrArraySize, target.MipLevels)
++    {
++        return false;
++    }
++    let footprint = |desc: &D3D12_RESOURCE_DESC, index| {
++        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
++        let mut bytes = 0;
++        // SAFETY: queries one subresource into correctly sized outputs.
++        unsafe { host.device.GetCopyableFootprints(desc, index, 1, 0, Some(&mut layout), None, None, Some(&mut bytes)) };
++        (layout, bytes)
++    };
++    let plans = pairs.map(|(src, dst)| {
++        let (layout, bytes) = footprint(&source, src);
++        let (other, extent) = footprint(&target, dst);
++        let a = layout.Footprint;
++        let b = other.Footprint;
++        (bytes != 0 && bytes != u64::MAX && bytes == extent && (a.Format, a.Width, a.Height, a.Depth, a.RowPitch)
++            == (b.Format, b.Width, b.Height, b.Depth, b.RowPitch)).then_some((src, dst, layout, bytes))
++    }).collect::<Option<Vec<_>>>();
++    let Some(plans) = plans else { return false };
++    let Some(bytes) = plans.iter().map(|plan| plan.3).max() else { return false };
++    let scratch = list.copy_scratch(bytes)
++        .unwrap_or_else(|| crate::host::fail(format_args!("allocating an exact depth copy scratch buffer")));
++    tracing::info!(subresources = plans.len(), bytes, "mapped depth copy through a device-local linear buffer");
++    for (src, dst, footprint, bytes) in plans {
++        let from = NativeCopyLocation::subresource(from, src);
++        let to = NativeCopyLocation::subresource(to, dst);
++        let plan = TwinPlan::Through { footprint, bytes, twin: footprint.Footprint.Format };
++        // SAFETY: the two complete subresources have identical footprints and
++        // are in copy states. The list retains the scratch, which starts and ends common.
++        unsafe {
++            twin_record(&list.list, &mut |barriers| crate::barstat::rb(&list.list, barriers),
++                &to.0, [0; 3], &from.0, None, plan, Some(&scratch));
++        }
++    }
++    true
++}
++
+ /// The steps of one [`copy_texture_region`], timed: a read back whole; the
+ /// source (its upload or the footprint's buffer); the destination's first
+ /// contents (zeros or its upload); its levels on demand; the states and the
+@@ -2103,8 +2160,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+                 }
+                 ensure_state(list, src, COPY_SOURCE);
+                 ensure_state(list, dst, COPY_DEST);
+-                // SAFETY: the distinct textures are retained by their recorded states.
+-                unsafe { list.list.CopyResource(to, from) };
++                // SAFETY: the live target descriptor determines the full subresource range.
++                let desc = unsafe { to.GetDesc() };
++                let count = u32::from(desc.MipLevels) * u32::from(desc.DepthOrArraySize) * planes.len() as u32;
++                if !experimental_depth_copy(list, host, from, to, (0..count).map(|sub| (sub, sub))) {
++                    // SAFETY: the distinct textures are retained by their recorded states.
++                    unsafe { list.list.CopyResource(to, from) };
++                }
+                 // The whole source has been consumed before publishing the
+                 // destination. An overlapping guest VA may name its source pages.
+                 ensure_state(list, dst, COPY_SOURCE);
+@@ -2410,9 +2472,15 @@ fn copy_within_mapped_texture(
+     // retains the texture and the optional box follows the desktop ABI.
+     unsafe {
+         crate::barstat::rb(&list.list, &[barrier(from, copy_dest, copy_source)]);
+-        list.list.CopyTextureRegion(&dst.0, x, y, z, &src.0, host_box);
+-        crate::barstat::rb(&list.list, &[barrier(to, copy_dest, copy_source)]);
+     }
++    if !(source_box.is_null() && [x, y, z] == [0; 3]
++        && experimental_depth_copy(list, host, &texture.texture, &texture.texture, std::iter::once((from, to))))
++    {
++        // SAFETY: the source and destination have separate copy states and the optional box follows the desktop ABI.
++        unsafe { list.list.CopyTextureRegion(&dst.0, x, y, z, &src.0, host_box) };
++    }
++    // SAFETY: the destination copy precedes publication on the same list.
++    unsafe { crate::barstat::rb(&list.list, &[barrier(to, copy_dest, copy_source)]) };
+     let (plane, local, data) = target;
+     crate::gpudetile::publish_mapped_plane(list, host, &data.source, &data.layout, &texture.texture, local, plane)
+         .unwrap_or_else(|error| crate::host::fail(format_args!("mapped texture copy publication failed: {error}")));

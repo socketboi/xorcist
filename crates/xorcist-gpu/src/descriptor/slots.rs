@@ -197,7 +197,7 @@ pub(crate) struct DynamicSlots {
     /// One flag per slot, scanned as before #704; the default (see [`plain`]).
     /// `None`: the bitmaps above are used.
     plain: Option<Vec<bool>>,
-    /// Free runs in the Direct Series X pool. Each run appears once in
+    /// Free runs in the indexed pool. Each run appears once in
     /// both indices, ordered by start for coalescing and by size for fit.
     ranges: Option<FreeRanges>,
 }

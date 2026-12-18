@@ -38,6 +38,29 @@ memory at 2.3 GB/s, 1 GB the CPU wrote). The recorder holds a copy of the
 memory both sides see that the frame reads, and 1 GB or more of read-back
 buffers, until it is done.
 
+## Matching protected commands in live runs
+
+`XORCIST_EXECUTION_TRACE=1` in a diagnostics build logs each protected Draw
+after its existing selector verification and retirement. Each entry names
+the guest queue, the immutable recording, its execution ordinal, the prefix
+submission and the checked native submission when using the relay. The
+entry includes the explicit arguments, the configured indirect argument
+and count locations, the guest root signature, the native pipeline names,
+and the observed selector words and ranges in a digest. A separate digest
+identifies the captured descriptor and backing leases within that run.
+
+    py scripts/compare-execution-traces.py A/stderr.log B/stderr.log --after-world-marker
+
+The comparison reports contiguous matches within a guest queue. It also
+reports structural matches and counts which input fields differ in that
+interval. Log discontinuities break a match. The tool exits with status 1
+if the key including selector observations has no match. The key covers
+the guarded command and the recorded evidence. Indirect argument buffer
+contents, shader outputs and commands outside the protected path still need
+replay or separate GPU checks. Use `XORCIST_TIMELINE_WORLD=1` with the frame
+CSV to time the interval between native Presents. The live trace does not
+request another GPU readback.
+
 ## Running it
 
     xorcist replay <folder> [--loops 5] [--timing detailed] [experiments]

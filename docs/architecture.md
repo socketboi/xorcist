@@ -108,7 +108,7 @@ lists what they cannot handle yet.
 F1 and F2 draw into the host swap chain on the shared presentation path.
 F2 and F3 poll host keyboard state between presents. F2 distinguishes
 rendered FPS from estimated display FPS when frame generation is active.
-The Xorcist caption and icon apply to the window selected for the swap chain,
+The `xorcist` caption and icon apply to the window selected for the swap chain,
 including owned top-level windows. The title still receives its creation and
 caption messages. The visible large and small icons come from shared PE
 resource groups 101 and 102. An icon change returns the previous guest icon.

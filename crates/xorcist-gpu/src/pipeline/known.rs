@@ -36,6 +36,9 @@ const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+/// A pipeline's Pixel recipe may use the quad mask. The stored guest shader
+/// still has its ordinary stage byte and is shared by both variants.
+const QUAD_MASK: u8 = 0x80;
 
 /// `XORCIST_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -134,7 +137,7 @@ impl Book {
         pending.pipeline.extend(id);
         pending.pipeline.push(shaders.len() as u8);
         for (shader, (hash, stage, new)) in shaders.iter().zip(prepared) {
-            pending.pipeline.push(stage);
+            pending.pipeline.push(stage | if shader.masked { QUAD_MASK } else { 0 });
             pending.pipeline.extend(hash);
             if new {
                 self.shaders.insert(hash);
@@ -635,7 +638,13 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        let stage = *STAGES.get(usize::from(head[0] & !QUAD_MASK))?;
+        let masked = head[0] & QUAD_MASK != 0;
+        if masked && stage != "pixel" {
+            return None;
+        }
+        let shader = super::shader(stage, &read(&hash)?);
+        shaders.push(if masked { shader.masked() } else { shader });
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -824,6 +833,38 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn quad_mask_recipe_reopens_with_the_same_key_and_guest_shader() {
+        use super::super::make;
+
+        let pixel = super::super::shader("pixel", b"known quad mask test");
+        let masked = pixel.masked();
+        let graphics = GraphicsState { sample_mask: 7, ..Default::default() };
+        let mut state = Vec::new();
+        graphics.put(&mut state);
+        let mut book = Book::new(PathBuf::new());
+        book.read(HashSet::new(), HashSet::new());
+        for (number, shader) in [(1, &pixel), (2, &masked)] {
+            let original = make::Pending::new(vec![shader.clone()], Some(Box::new(graphics.clone())));
+            book.note([number; 16], std::slice::from_ref(shader), Some(&state));
+            let record = book.pending.back().unwrap();
+            let stage = record.pipeline[21];
+            assert_eq!(stage, 1 | if number == 2 { QUAD_MASK } else { 0 });
+            let mut read = |hash: &[u8; 32]| {
+                assert_eq!(hash, blake3::hash(&pixel.container).as_bytes());
+                Some(pixel.container.clone())
+            };
+            let (shaders, state) = parse(&record.pipeline[4..], &mut read).unwrap();
+            assert!(Arc::ptr_eq(&shaders[0], shader));
+            assert_eq!(make::Pending::new(shaders, state).key(), original.key());
+        }
+        assert_eq!(book.pending[0].shaders[0], 1);
+        assert!(book.pending[1].shaders.is_empty());
+        let mut invalid = book.pending[1].pipeline[4..].to_vec();
+        invalid[17] = QUAD_MASK;
+        assert!(parse(&invalid, &mut |_| panic!("a vertex shader cannot use a quad mask")).is_none());
     }
 
     #[test]

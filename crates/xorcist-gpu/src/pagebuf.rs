@@ -420,7 +420,7 @@ fn zero_tile(device: &ID3D12Device) -> Option<&'static ZeroTile> {
     if let Some(zero) = ZERO.get() {
         return Some(zero);
     }
-    let heap = tile_heap(device, false, TILE)?;
+    let heap = tile_heap(device, false, TILE).ok()?;
     let (placed, data) = placed_over_bytes(device, &heap, TILE)?;
     // SAFETY: this new placed buffer maps the entire, as yet unpublished,
     // tile. No GPU operation ever writes it through a Shadow resource.
@@ -488,13 +488,13 @@ fn make_heap(device: &ID3D12Device, card: bool, tiles: u32) -> Option<ID3D12Heap
         return None;
     }
     let bytes = u64::from(tiles) * TILE;
-    let heap = tile_heap(device, card, bytes)?;
+    let heap = tile_heap(device, card, bytes).ok()?;
     crate::cardledger::heap(&heap, crate::cardledger::Kind::PagedSpare);
     STATS[if card { 4 } else { 5 }].fetch_add(bytes, Ordering::Relaxed);
     Some(heap)
 }
 
-pub(crate) fn tile_heap(device: &ID3D12Device, card: bool, bytes: u64) -> Option<ID3D12Heap> {
+pub(crate) fn tile_heap(device: &ID3D12Device, card: bool, bytes: u64) -> windows::core::Result<ID3D12Heap> {
     let properties = if card {
         D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
     } else {
@@ -513,9 +513,9 @@ pub(crate) fn tile_heap(device: &ID3D12Device, card: bool, bytes: u64) -> Option
     if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, card, bytes, "page buffers: no heap for tiles");
-        return None;
+        return Err(e);
     }
-    made
+    made.ok_or_else(windows::core::Error::empty)
 }
 
 /// The tests: while set, no tile is taken from the card (as a card that is full).
@@ -2343,14 +2343,14 @@ mod tests {
         let usage = || host.video_memory().map(|[_, used, ..]| used).unwrap_or(0);
         for card in [true, false] {
             let base = usage();
-            let many: Vec<_> = (0..1000).filter_map(|_| tile_heap(&host.device, card, TILE)).collect();
+            let many: Vec<_> = (0..1000).filter_map(|_| tile_heap(&host.device, card, TILE).ok()).collect();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             let spent = usage().saturating_sub(base);
             eprintln!("PAGEHEAP card={card} 1000 heaps of 64 KiB (64 MB asked): usage +{} MB", spent >> 20);
             drop(many);
             std::thread::sleep(std::time::Duration::from_millis(1500));
             let base = usage();
-            let one = tile_heap(&host.device, card, 64 << 20);
+            let one = tile_heap(&host.device, card, 64 << 20).ok();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             eprintln!("PAGEHEAP card={card} 1 heap of 64 MiB: usage +{} MB", usage().saturating_sub(base) >> 20);
             drop(one);

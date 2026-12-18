@@ -45,7 +45,7 @@ pub(super) mod pair;
 
 mod minmax;
 mod cube_array;
-use cube_array::cube_arrays;
+use cube_array::{DeclaredViews, cube_arrays};
 mod trips;
 pub(crate) mod keep_old;
 pub(crate) mod lds_batch;
@@ -180,29 +180,29 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
 /// past the thread count (early return when safe, else `partial_active`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_with_particles(parts, counted, None, &HashSet::new())
+    lower_with_particles(parts, counted, None, &DeclaredViews::default())
 }
 
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16], psv: &[u8]) -> Result<Lowered, ShaderError> {
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
     let knee = (digest == DUST && parts.native.stage == HwStage::Ps).then(super::particle_knee).flatten();
-    let arrays = cube_array::declared_arrays(parts, psv);
-    if arrays.is_empty() && knee.is_none() { return lower(parts) }
-    lower_with_particles(parts, counted_in_threads(parts), knee, &arrays)
+    let views = cube_array::declared_views(parts, psv);
+    if views.cube_arrays.is_empty() && views.multisampled.is_empty() && knee.is_none() { return lower(parts) }
+    lower_with_particles(parts, counted_in_threads(parts), knee, &views)
 }
 
-fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>, arrays: &HashSet<Site>) -> Result<Lowered, ShaderError> {
+fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>, views: &DeclaredViews) -> Result<Lowered, ShaderError> {
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default(), arrays)?;
+        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default(), views)?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // An active plan requires native acceleration structures. Retrying the
     // software walk would both use the wrong backing and hide this error.
-    let mut l = lower_with(parts, counted, knee, plan, arrays).map_err(|error| match error {
+    let mut l = lower_with(parts, counted, knee, plan, views).map_err(|error| match error {
         ShaderError::NativeTraversalUnavailable { .. } => error,
         cause => ShaderError::NativeTraversalLowering { cause: Box::new(cause) },
     })?;
@@ -210,7 +210,7 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>, arrays:
     Ok(l)
 }
 
-fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan, arrays: &HashSet<Site>) -> Result<Lowered, ShaderError> {
+fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan, views: &DeclaredViews) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
@@ -218,7 +218,8 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
         let rq = plan.take().unwrap_or_default();
         let mut lower = Lower::new_with(parts, &bad, rq);
         lower.particle_knee = knee;
-        lower.cube_arrays.extend(arrays);
+        lower.cube_arrays.extend(&views.cube_arrays);
+        lower.declared_msaa.clone_from(&views.multisampled);
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -537,11 +538,8 @@ struct Lower<'a> {
     exchange: Option<(u32, bool, Vec<bool>)>,
     /// Extra group-shared dwords used by static half-wave exchange sites.
     private_exchange_dwords: u32,
-    #[cfg(any(test, feature = "diagnostics"))]
     shared_vgpr_exchange: Option<V>,
-    #[cfg(any(test, feature = "diagnostics"))]
     group_scalar_lds: Option<V>,
-    #[cfg(any(test, feature = "diagnostics"))]
     group_vote_lds: Option<V>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
@@ -585,7 +583,6 @@ struct Lower<'a> {
     wave_base: Option<V>,
     /// With `wave_base`: this thread's place among the active lanes of its host wave.
     wave_rank: Option<V>,
-    #[cfg(any(test, feature = "diagnostics"))]
     full_vote_pair: Option<V>,
     /// The host waves of a console wave meet on their own ([`with_pair_meetings`]): the first
     /// of the LDS dwords that count each console wave's arrivals, and the dword of this
@@ -683,6 +680,8 @@ struct Lower<'a> {
     partial_active: Option<V>,
     /// Cube image sites (`dim` 3) whose descriptor is a `TextureCubeArray`.
     cube_arrays: HashSet<Site>,
+    /// Loads of statically declared MSAA texture descriptor words.
+    declared_msaa: HashMap<Site, u32>,
     #[cfg(test)]
     group_barriers: u32,
     #[cfg(test)]
@@ -766,7 +765,6 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 // bit) as a number.
 mod analysis;
 pub use analysis::with_program;
-#[cfg(any(test, feature = "diagnostics"))]
 pub(super) use analysis::{lane_regions, reconvergence};
 pub use analysis::{lds_clamped, lds_clamped_mesh};
 pub(super) use analysis::last_resort_wanted;
@@ -1146,7 +1144,6 @@ fn ticket_on() -> bool {
 }
 
 pub(super) fn host_max_wave() -> u32 {
-    #[cfg(any(test, feature = "diagnostics"))]
     if let Some(width) = super::wave_cfg::host_width() {
         return width;
     }
@@ -1443,10 +1440,7 @@ pub(super) fn code_table_after() -> bool {
 /// In an uncounted one-thread group, the only active guest lane is the
 /// executing thread. First-lane reads with empty EXEC still use mask lowering.
 fn single_thread_first_lane(native: &NativeProgram) -> bool {
-    #[cfg(any(test, feature = "diagnostics"))]
     let adaptive = super::wave_cfg::adaptive();
-    #[cfg(not(any(test, feature = "diagnostics")))]
-    let adaptive = false;
     adaptive && matches!(native.io, StageIo::Cs(cs) if cs.threads == [1, 1, 1])
         && !crate::spill::is_spilled(native)
 }
@@ -1554,23 +1548,11 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            #[cfg(any(test, feature = "diagnostics"))]
             let strict_wave = super::wave_cfg::host_width().is_some();
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let strict_wave = false;
-            #[cfg(any(test, feature = "diagnostics"))]
             let shared_vgprs = super::wave_cfg::uses_shared_vgprs();
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let shared_vgprs = false;
-            #[cfg(any(test, feature = "diagnostics"))]
             let independent_lds = super::wave_cfg::independent_lds();
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let independent_lds = false;
-            #[cfg(any(test, feature = "diagnostics"))]
             let adaptive_wave = super::wave_cfg::adaptive()
                 && !crate::spill::is_spilled(x.native);
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let adaptive_wave = false;
             let flat_lane_candidate = adaptive_wave
                 // A 1D group's trailing partial wave has the same lane
                 // numbering as a full wave. Only its launch mask differs.
@@ -1613,6 +1595,7 @@ impl<'a> Lower<'a> {
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
                     || n.starts_with("v_permlane")
+                    || strict_wave && n == "image_sample"
                     || n.starts_with("v_mbcnt") && !(flat_lane_candidate
                         && matches!(&i.fields, Fields::Valu(v)
                             if matches!(v.src.first(), Some(Operand::Const(128..=208) | Operand::Literal(_)))))
@@ -1979,7 +1962,6 @@ impl<'a> Lower<'a> {
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
-                    #[cfg(any(test, feature = "diagnostics"))]
                     let replaced = if super::wave_cfg::host_width() == Some(32) {
                         // Guest definitions no longer prove uniformity for
                         // candidate or committed values materialised by DXR.
@@ -1991,8 +1973,6 @@ impl<'a> Lower<'a> {
                     } else {
                         HashSet::new()
                     };
-                    #[cfg(not(any(test, feature = "diagnostics")))]
-                    let replaced = HashSet::new();
                     lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0,
                         &lds_order.unstable, &replaced, false)
                 }
@@ -2007,11 +1987,8 @@ impl<'a> Lower<'a> {
             },
             exchange,
             private_exchange_dwords: 0,
-            #[cfg(any(test, feature = "diagnostics"))]
             shared_vgpr_exchange: None,
-            #[cfg(any(test, feature = "diagnostics"))]
             group_scalar_lds: None,
-            #[cfg(any(test, feature = "diagnostics"))]
             group_vote_lds: None,
             clane: None,
             every_lane: if FOLDED.get() || NATIVE_MASKS.get() { all_lane_blocks(x.st) } else { None },
@@ -2020,7 +1997,6 @@ impl<'a> Lower<'a> {
             ticket,
             wave_base: None,
             wave_rank: None,
-            #[cfg(any(test, feature = "diagnostics"))]
             full_vote_pair: None,
             pairs,
             meeting: None,
@@ -2104,6 +2080,7 @@ impl<'a> Lower<'a> {
             },
             lds_batch: None,
             cube_arrays: cube_arrays(p, x.res),
+            declared_msaa: HashMap::new(),
         }
     }
 
@@ -2819,7 +2796,6 @@ impl<'a> Lower<'a> {
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
-                #[cfg(any(test, feature = "diagnostics"))]
                 if super::wave_cfg::group_schedule() {
                     // This is the generated epoch counter, advancing only on
                     // edges between guest blocks. The schedule checker requires
@@ -2836,7 +2812,6 @@ impl<'a> Lower<'a> {
         self.cur = self.s.entry;
         self.hoist_lds_inits();
         self.find_sections();
-        #[cfg(any(test, feature = "diagnostics"))]
         if super::wave_cfg::uses_shared_vgprs() && !self.sections.is_empty() {
             return Err(unsupported(0, "shared VGPRs in a whole-wave section"));
         }
@@ -2899,7 +2874,6 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
                 self.inst(b, i)?;
-                #[cfg(any(test, feature = "diagnostics"))]
                 if super::wave_cfg::uses_shared_vgprs() {
                     self.mirror_shared_writes(&p.blocks[b].insts[i])?;
                 }
@@ -2937,7 +2911,6 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
-        #[cfg(any(test, feature = "diagnostics"))]
         if super::wave_cfg::group_schedule()
             && let Err((block, reason)) = self.s.m.check_group_schedule(
                 // A guest edge can leave a newly emitted tail or pass through
@@ -3537,7 +3510,6 @@ impl<'a> Lower<'a> {
             59,
             &[h, row],
         );
-        #[cfg(any(test, feature = "diagnostics"))]
         if super::wave_cfg::group_schedule() {
             // This CBV represents the immutable host root constants, and the
             // row is an immediate. Other CBVs and descriptor loads carry no
@@ -5049,10 +5021,7 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        #[cfg(any(test, feature = "diagnostics"))]
         let checked = super::wave_cfg::group_schedule();
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let checked = false;
         if checked {
             self.s.m.atomic(e, Rmw::Xchg, ptr, zero);
         } else {
@@ -5553,7 +5522,6 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return Ok((lo, hi));
         }
-        #[cfg(any(test, feature = "diagnostics"))]
         super::wave_cfg::record_dependency(super::wave_cfg::Dependency::CrossHalfExchange);
         if self.pairs.is_some() {
             if at == self.cur {
@@ -5577,10 +5545,7 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
         let ptr = self.s.m.element(at, lds, index);
-        #[cfg(any(test, feature = "diagnostics"))]
         let checked = super::wave_cfg::group_schedule();
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let checked = false;
         if checked {
             // Every lane in a half contributes the same word. Make these
             // concurrent writes atomic, including exchanges emitted late into
@@ -5599,7 +5564,6 @@ impl<'a> Lower<'a> {
         } else {
             (self.s.m.load(at, p0), self.s.m.load(at, p1))
         };
-        #[cfg(any(test, feature = "diagnostics"))]
         if checked {
             self.s.m.group_value(lo);
             self.s.m.group_value(hi);
@@ -5612,7 +5576,6 @@ impl<'a> Lower<'a> {
     }
 
     fn single_use_exchange(&self, private: bool) -> bool {
-        #[cfg(any(test, feature = "diagnostics"))]
         // The experiment has one logical wave per group. A widened guest
         // branch reaches this site as a group when both halves reach it.
         if private && self.pairs.is_none() && self.all_lanes(self.cur_ir)
@@ -5620,14 +5583,12 @@ impl<'a> Lower<'a> {
         {
             return true;
         }
-        let _ = private;
         false
     }
 
     /// Publish presence and value in one phase. Both are from the same
     /// physical wave and one guest EXEC epoch. No lane may reuse this
     /// mailbox until the group's reads have retired.
-    #[cfg(any(test, feature = "diagnostics"))]
     fn exchange_first_lane(&mut self, has: V, value: V) -> Option<((V, V), (V, V))> {
         if !super::wave_cfg::selective_group_vote()
             || self.s.lds_dwords + self.private_exchange_dwords + 4 > HOST_LDS_DWORDS
@@ -5783,7 +5744,6 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::WAVE_OPS;
             let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
             let result = self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]);
-            #[cfg(any(test, feature = "diagnostics"))]
             if super::wave_cfg::group_schedule() {
                 self.s.m.group_value(result);
             }
@@ -5810,7 +5770,6 @@ impl<'a> Lower<'a> {
         if let Some(active) = self.partial_active {
             set = self.s.m.bin(c, Bin::And, set, active);
         }
-        #[cfg(any(test, feature = "diagnostics"))]
         if super::wave_cfg::group_schedule() {
             return self.group_branch_vote(set, any);
         }
@@ -5827,7 +5786,6 @@ impl<'a> Lower<'a> {
 
     /// All threads submit their logical predicate, including lanes with no
     /// guest work. This vote does not depend on physical Wave32 lane ordering.
-    #[cfg(any(test, feature = "diagnostics"))]
     fn group_branch_vote(&mut self, bit: V, any: bool) -> Result<V, Why> {
         super::wave_cfg::record_dependency(super::wave_cfg::Dependency::GroupVote);
         if std::env::var_os("XORCIST_WAVE_GROUP_LEADERS").is_some_and(|value| value == "1")
@@ -5874,7 +5832,6 @@ impl<'a> Lower<'a> {
         self.group_branch_vote_atomic(bit, any)
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
     fn group_vote_storage(&mut self) -> Result<V, Why> {
         if let Some(lds) = self.group_vote_lds {
             return Ok(lds);
@@ -5891,7 +5848,6 @@ impl<'a> Lower<'a> {
         Ok(lds)
     }
 
-    #[cfg(any(test, feature = "diagnostics"))]
     fn group_branch_vote_atomic(&mut self, bit: V, any: bool) -> Result<V, Why> {
         let lds = self.group_vote_storage()?;
         let zero = self.s.m.i32(0);
@@ -5936,7 +5892,6 @@ impl<'a> Lower<'a> {
     /// vote, even when its guest contribution is all false. Both waves can
     /// read the published pair. A second barrier retires their reads before
     /// either slot can be reused by the next dynamic visit.
-    #[cfg(any(test, feature = "diagnostics"))]
     fn group_branch_vote_leaders(&mut self, lds: V, base: V, bit: V, any: bool) -> V {
         let zero = self.s.m.i32(0);
         let one = self.s.m.i32(1);
@@ -6082,10 +6037,7 @@ impl<'a> Lower<'a> {
     fn preserved_vgpr(&mut self, inst: &Inst, reg: Reg, new: Value) -> Option<V> {
         // keep_old proves the old value dead outside EXEC. A partial
         // dispatch adds another predicate which that proof does not cover.
-        #[cfg(any(test, feature = "diagnostics"))]
         let shared = super::wave_cfg::uses_shared_vgprs() && super::wave_cfg::shared_write_half(new).is_some();
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let shared = false;
         if !shared && self.partial_active.is_none() && self.keep_free.contains(&new) {
             return None;
         }
@@ -6097,7 +6049,6 @@ impl<'a> Lower<'a> {
     /// Both logical lanes retain the same post-write value. The proved
     /// owner publishes after its EXEC and DPP guards have preserved the
     /// slots it did not write.
-    #[cfg(any(test, feature = "diagnostics"))]
     fn mirror_shared_writes(&mut self, inst: &Inst) -> Result<(), Stop> {
         for &(_, value) in &inst.writes {
             let Some(upper) = super::wave_cfg::shared_write_half(value) else { continue };
@@ -6273,7 +6224,6 @@ impl<'a> Lower<'a> {
             return Err("a cross-lane operation outside compute");
         }
         debug_assert!(self.s.threads.is_none() || self.console_lanes);
-        #[cfg(any(test, feature = "diagnostics"))]
         super::wave_cfg::record_dependency(super::wave_cfg::Dependency::LaneOperation);
         self.s.flags |= flags::WAVE_OPS;
         Ok(())
@@ -7591,7 +7541,6 @@ impl<'a> Lower<'a> {
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => {
-                #[cfg(any(test, feature = "diagnostics"))]
                 if self.group_scalar_load(inst, (b, i)).map_err(|why| unsupported(offset, why))? {
                     return Ok(());
                 }
@@ -7731,7 +7680,6 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
-        #[cfg(any(test, feature = "diagnostics"))]
         super::wave_cfg::record_dependency(super::wave_cfg::Dependency::LdsMeeting);
         if self.half_meet {
             self.cur = self.order_waves(self.cur, self.reached_by_group());
@@ -8549,7 +8497,6 @@ impl<'a> Lower<'a> {
     /// Execute a scalar table read once for a logical wave. Independent
     /// loads on the two physical waves cannot establish a common value,
     /// even if the offset is uniform (the contents can change between loads).
-    #[cfg(any(test, feature = "diagnostics"))]
     fn group_scalar_load(&mut self, inst: &Inst, site: Site) -> Result<bool, Why> {
         if !super::wave_cfg::group_schedule()
             || !self.all_lanes(site.0)
@@ -11344,7 +11291,6 @@ impl<'a> Lower<'a> {
                         need(self.cur_ir);
                         return Err("a lane read where not every lane runs");
                     }
-                    #[cfg(any(test, feature = "diagnostics"))]
                     super::wave_cfg::record_dependency(super::wave_cfg::Dependency::CrossHalfExchange);
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
@@ -11388,7 +11334,6 @@ impl<'a> Lower<'a> {
                 }
                 // RDNA's indexed scalar read can source a VGPR from outside
                 // EXEC. DXIL requires that source lane to execute the call.
-                #[cfg(any(test, feature = "diagnostics"))]
                 if super::wave_cfg::host_width() == Some(64)
                     && self.s.threads.is_some_and(|threads| threads.into_iter().product::<u32>() == 64)
                     && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
@@ -11489,10 +11434,7 @@ impl<'a> Lower<'a> {
                         // the console wave (the ray-tracing builder's scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        #[cfg(any(test, feature = "diagnostics"))]
                         let strict_wave = super::wave_cfg::host_width().is_some();
-                        #[cfg(not(any(test, feature = "diagnostics")))]
-                        let strict_wave = false;
                         if !strict_wave && *OWN.get_or_init(|| std::env::var_os("XORCIST_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
                             return int(self, mine);
                         }
@@ -11516,10 +11458,7 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            #[cfg(any(test, feature = "diagnostics"))]
                             let packed = self.exchange_first_lane(has, mine);
-                            #[cfg(not(any(test, feature = "diagnostics")))]
-                            let packed = None;
                             if let Some(packed) = packed {
                                 packed
                             } else {
@@ -13612,6 +13551,10 @@ impl<'a> Lower<'a> {
             // view. Its declared binding identifies the cube ABI here.
             5 if self.cube_arrays.contains(&site) => (9, 3),
             5 => (7, 3),
+            // Gen9 appends the sample index after the pixel and array
+            // coordinates. DXIL takes it in the textureLoad mip operand.
+            6 if name == "image_load" => (3, 2),
+            7 if name == "image_load" => (8, 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -13649,6 +13592,10 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
+        let multisampled = matches!(kind, 3 | 8);
+        if multisampled && uav {
+            return Err("a multisampled image UAV");
+        }
         // A UAV inside an ordered section is a rasterizer ordered view.
         let ordered = uav && self.ordered.contains(&site);
         if ordered {
@@ -13807,6 +13754,16 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            if kind == 2 && !*d16 && matches!(src, Source::Phi { .. } | Source::Select { .. }) {
+                let mut values = [iu; 4];
+                for (channel, value) in values.iter_mut().enumerate() {
+                    let bits = inst.read(Reg::V(reg + channel as u16)).ok_or("image store data")?;
+                    *value = self.i32_of(bits)?;
+                }
+                if self.formatted_merged_texture_store(src, &cs, &values, guard, props.0)? {
+                    return Ok(());
+                }
+            }
             // One word put together from bit fields and written to all four
             // channels is a packed texel for a 32-bit integer view (the TAA
             // resolve's R9G9B9E5 into R32_UINT): the console writes its bits.
@@ -13886,17 +13843,13 @@ impl<'a> Lower<'a> {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
-            let h = self.handle(site, src, false, props)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
                 addr_val(self, 0)?
             };
-            let i32t = self.s.t.i32;
-            let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-            let d = self
-                .s
-                .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+            let d = self.query_texture_dimensions(site, src, props, mip, guard)?;
+            let c = self.cur;
             let one = self.s.m.i32(1);
             let present = match kind {
                 1 => [true, false, false, true],
@@ -13910,10 +13863,11 @@ impl<'a> Lower<'a> {
                 let mut x = if ch == 3 && uav || !present[ch as usize] {
                     one
                 } else {
-                    self.s.m.extract(c, d, ch)
+                    d[ch as usize]
                 };
-                if kind == 9 && ch == 2 {
-                    // D3D reports cubes; the console's `resinfo` counts faces.
+                if kind == 9 && *dim == 3 && ch == 2 {
+                    // The native CUBE encoding reports faces. NewBe's
+                    // 2D_ARRAY encoding of the same view reports cubes.
                     let six = self.s.m.i32(6);
                     x = self.s.m.bin(c, Bin::Mul, x, six);
                 }
@@ -13924,15 +13878,45 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
+        // A compute sample in the exact wave scheduler needs the guest
+        // quad's coordinates even when EXEC masks off some of its lanes.
+        // Read them while the whole wave is present, then issue SampleGrad
+        // under the original access guard. Each quad fits in one half-wave.
+        let gradients = if op == 60 && self.x.native.stage == HwStage::Cs
+            && super::wave_cfg::host_width().is_some()
+        {
+            if name != "image_sample" || kind != 2 || *unorm || *a16 {
+                return Err("an implicit compute sample outside normalized 2D coordinates");
+            }
+            if !self.all_lanes(b) {
+                need(b);
+                return Err("a compute sample whose quad coordinates are not all available");
+            }
+            self.cross_lane(true)?;
+            let mut dx = [self.s.m.undef(self.s.t.f32); 3];
+            let mut dy = dx;
+            for k in 0..2 {
+                let coordinate = addr_u32(self, k)?;
+                let origin = self.quad_read(coordinate, [0; 4]);
+                let right = self.quad_read(coordinate, [1; 4]);
+                let below = self.quad_read(coordinate, [2; 4]);
+                let (origin, right, below) = (self.as_float(origin), self.as_float(right), self.as_float(below));
+                dx[k] = self.s.m.bin(self.cur, Bin::Sub, right, origin);
+                dy[k] = self.s.m.bin(self.cur, Bin::Sub, below, origin);
+            }
+            Some((dx, dy))
+        } else {
+            None
+        };
         // Gen9 MIMG only accesses descriptors for lanes in EXEC. For
         // explicit-level pixel samples the host can keep that control flow
         // without changing derivatives. In particular, sparse heap lowering
         // checks the descriptor at handle creation, before the result's
         // usual VGPR select. Checking an inactive lane would report a miss
         // for an index the guest never sampled.
-        let access = self.begin_guarded(
-            guard.filter(|_| self.s.pixel && op == 62 && matches!(kind, 2 | 5 | 7)),
-        );
+        let access = self.begin_guarded(guard.filter(|_| {
+            gradients.is_some() || multisampled || self.s.pixel && op == 62 && matches!(kind, 2 | 5 | 7)
+        }));
         let c = self.cur;
         let h = self.handle(site, src, false, props)?;
         if !uav && access.is_none() {
@@ -14013,13 +13997,16 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
-            if matches!(kind, 5 | 9) {
-                let (dir, slice) = self.cube_direction(cs[0], cs[1], cs[2], kind == 9);
+            let cube_face = if matches!(kind, 5 | 9) {
+                let (dir, slice, face) = self.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                 cs[..3].copy_from_slice(&dir);
                 if let Some(slice) = slice {
                     cs[3] = slice;
                 }
-            }
+                Some(face)
+            } else {
+                None
+            };
             if *unorm {
                 // Texel coordinates: divided by the size of level 0.
                 let i32t = self.s.t.i32;
@@ -14146,6 +14133,14 @@ impl<'a> Lower<'a> {
                 last_r
             };
             match op {
+                60 if gradients.is_some() => {
+                    let (dx, dy) = gradients.expect("proved compute gradients");
+                    args.extend(&os);
+                    args.extend(dx);
+                    args.extend(dy);
+                    args.push(clamp);
+                    call_sample(self, "sampleGrad.f32", 63, &args, &mut gathered)
+                }
                 // Outside a pixel shader there are no screen derivatives:
                 // the validator refuses `sample` there ("features
                 // incompatible with the shader stage": 730 compute programs,
@@ -14207,54 +14202,26 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if matches!(kind, 5 | 9) => {
-                    // A cube with explicit gradients: the host wants them
-                    // as changes of the direction, the console gives the
-                    // changes of the face coordinates (the face is one
-                    // unit wide). The level they select is taken from the
-                    // longer of the two, in texels, and sampled directly.
-                    // shortcut: no anisotropic filtering for these samples
-                    // (the longer axis alone decides the level).
-                    let mut len = [fu; 2];
-                    for (axis, slot) in len.iter_mut().enumerate() {
-                        let mut sum = self.s.m.f32(0);
-                        for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
-                            let sq = self.s.m.bin(c, Bin::Mul, x, x);
-                            sum = self.s.m.bin(c, Bin::Add, sum, sq);
-                        }
-                        *slot = self.unary(24, sum); // square root
-                    }
-                    let longer = self.binary(35, len[0], len[1]); // maximum
-                    let i32t = self.s.t.i32;
-                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                    let z = self.s.m.i32(0);
-                    let d = self
-                        .s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
-                    let width = self.s.m.extract(c, d, 0);
-                    let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
-                    let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL's logarithm is the one to base 2 (it was taken for
-                    // the natural one: every level came out 1.44 times too
-                    // high; DexNom/Xorcist 921d8d3b). A length of 0 gives
-                    // minus infinity, which the sampler clamps to level 0.
-                    // SampleLevel takes no clamp: the instruction's least
-                    // level is applied here.
-                    let lod = self.unary(23, texels);
-                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
-                    args.extend(&os);
-                    args.push(lod);
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
-                }
                 63 => {
-                    let mut g = vec![fu; 6];
-                    for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                    let mut g = [fu; 6];
+                    for (axis, vector) in g.chunks_exact_mut(3).enumerate() {
+                        for (k, slot) in vector.iter_mut().take(grads).enumerate() {
+                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
+                            *slot = to_float(self, x);
+                        }
+                        if let Some(face) = cube_face {
+                            // AMD RDNA2 ISA table 44 supplies two projected
+                            // gradients per axis. The reconstructed direction
+                            // has a constant unit major component, so the
+                            // derivative of the inverse projection scales the
+                            // face gradients by two and leaves the major axis
+                            // at zero. SampleGrad then retains the footprint.
+                            let two = self.s.m.f32(2.0f32.to_bits());
+                            let u = self.s.m.bin(c, Bin::Mul, vector[0], two);
+                            let v = self.s.m.bin(c, Bin::Mul, vector[1], two);
+                            let zero = self.s.m.f32(0);
+                            vector.copy_from_slice(&self.cube_vector(u, v, zero, face));
+                        }
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -14385,9 +14352,12 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // Preserve the immediate border sampler's colour for
+                        // each tap outside the selected mip. TextureLoad has
+                        // no sampler, and clamping such a tap could turn a
+                        // depth-pyramid border into an occluder.
+                        // shortcut: round to a whole mip. Other address modes
+                        // and dynamic or custom border samplers keep clamping.
                         let lod = addr_packed(self, coord_base, coords)?;
                         let lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -14401,7 +14371,21 @@ impl<'a> Lower<'a> {
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
-                        let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        let ch = dmask.trailing_zeros();
+                        let sampler_words: Option<[u32; 4]> = match ss {
+                            Source::Constant(words) => words.as_slice().try_into().ok(),
+                            _ => None,
+                        };
+                        let (border_axes, border_colour) = match sampler_words {
+                            Some(words @ [_, _, _, border]) if border >> 30 != 3 => {
+                                let sampler = super::sampler::StaticSampler::from_words(words);
+                                let value = sampler.border == 2 || sampler.border == 1 && ch == 3;
+                                ([sampler.address[0] == 4, sampler.address[1] == 4], if value { one } else { zero })
+                            }
+                            _ => ([false; 2], zero),
+                        };
+                        let no_border = self.s.m.bool(false);
+                        let (mut lo, mut hi) = ([(iu, no_border); 2], [(iu, no_border); 2]);
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
@@ -14414,16 +14398,20 @@ impl<'a> Lower<'a> {
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
                             for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
-                                let x = self.binary(35, x, zero); // maximum
-                                let x = self.binary(36, x, last); // minimum
-                                *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
+                                if border_axes[k] {
+                                    let below = self.s.m.cmp(c, pred::OLT, x, zero);
+                                    let above = self.s.m.cmp(c, pred::OGT, x, last);
+                                    slot.1 = self.s.m.bin(c, Bin::Or, below, above);
+                                }
+                                let in_range = self.binary(35, x, zero); // maximum
+                                let in_range = self.binary(36, in_range, last); // minimum
+                                slot.0 = self.s.m.cast(c, Cast::FpToSi, in_range, i32t);
                             }
                         }
-                        let ch = dmask.trailing_zeros();
                         let mut g = [fu; 4];
                         let mut read = None;
                         let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        for (slot, ((x, x_border), (y, y_border))) in g.iter_mut().zip(texels) {
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
@@ -14432,7 +14420,13 @@ impl<'a> Lower<'a> {
                                 66,
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
-                            *slot = self.s.m.extract(c, r, ch);
+                            let texel = self.s.m.extract(c, r, ch);
+                            *slot = if border_axes.iter().any(|&axis| axis) {
+                                let border = self.s.m.bin(c, Bin::Or, x_border, y_border);
+                                self.s.m.select(c, border, border_colour, texel)
+                            } else {
+                                texel
+                            };
                             read = Some(r);
                         }
                         gathered = Some(g);
@@ -14449,7 +14443,7 @@ impl<'a> Lower<'a> {
             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
                 *slot = addr_val(self, k)?;
             }
-            let mip = if name == "image_load_mip" {
+            let mip = if multisampled || name == "image_load_mip" {
                 addr_val(self, coords)?
             } else if uav {
                 // Our declarations have four channels.
@@ -14526,12 +14520,12 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The direction (and, for `array`, the cube slice) a cube sample's face
+    /// The direction, face and optional cube slice a cube sample's face
     /// coordinates stand for: the console takes s and t in [1, 2]
     /// (`v_cubesc`/`v_cubetc` over `|v_cubema|`, plus 1.5) and `8 * slice +
     /// face` (`v_cubeid`), clamping face ids 6 and 7 to face 5 (-z), which
     /// the host's cube sampling turns back into the same texel.
-    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>, V) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -14539,12 +14533,6 @@ impl<'a> Lower<'a> {
         let u = self.s.m.bin(c, Bin::Sub, u, three);
         let v = self.s.m.bin(c, Bin::Mul, t, two);
         let v = self.s.m.bin(c, Bin::Sub, v, three);
-        let z = self.s.m.f32(0x8000_0000);
-        let (nu, nv) = (
-            self.s.m.bin(c, Bin::Sub, z, u),
-            self.s.m.bin(c, Bin::Sub, z, v),
-        );
-        let (one, mone) = (k(self, 1.0), k(self, -1.0));
         let idx = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
         let seven = self.s.m.i32(7);
         let f = self.s.m.bin(c, Bin::And, idx, seven);
@@ -14553,23 +14541,93 @@ impl<'a> Lower<'a> {
             let s = self.s.m.bin(c, Bin::LShr, idx, k3);
             self.s.m.cast(c, Cast::UiToFp, s, self.s.t.f32)
         });
+        let one = k(self, 1.0);
+        (self.cube_vector(u, v, one, f), slice, f)
+    }
+
+    /// Both directions and their derivatives use the same face orientation.
+    fn cube_vector(&mut self, u: V, v: V, major: V, face: V) -> [V; 3] {
+        let c = self.cur;
+        let z = self.s.m.f32(0x8000_0000);
+        let nu = self.s.m.bin(c, Bin::Sub, z, u);
+        let nv = self.s.m.bin(c, Bin::Sub, z, v);
+        let negative_major = self.s.m.bin(c, Bin::Sub, z, major);
         // Per face +x, -x, +y, -y, +z, -z (6 and 7 clamp to -z on RDNA2).
         let table = [
-            [one, mone, u, u, u, nu],
-            [nv, nv, one, mone, nv, nv],
-            [nu, u, v, nv, one, mone],
+            [major, negative_major, u, u, u, nu],
+            [nv, nv, major, negative_major, nv, nv],
+            [nu, u, v, nv, major, negative_major],
         ];
-        let dir = table.map(|row| {
+        table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
                 let p = if n == 5 { pred::IUGE } else { pred::EQ };
-                let is = self.s.m.cmp(c, p, f, kn);
+                let is = self.s.m.cmp(c, p, face, kn);
                 r = self.s.m.select(c, is, x, r);
             }
             r
+        })
+    }
+
+    /// Gen9 partitions a non-uniform dimensions query by descriptor. WARP
+    /// can use the first descriptor for the whole wave even when DXIL marks
+    /// the heap index non-uniform. Keep the Gen9 partition for compute, where
+    /// wave reads include every executing lane. No guest wave size is needed.
+    fn query_texture_dimensions(
+        &mut self, site: Site, src: &Source, props: (u32, u32), mip: V, guard: Option<V>,
+    ) -> Result<[V; 4], Why> {
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let nonuniform = match src {
+            Source::Loaded { load, .. } => self.x.res.waterfall.loads.contains(load),
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => true,
+            _ => false,
+        };
+        if self.x.native.stage != HwStage::Cs || !nonuniform || props.0 & 0x1000 != 0 {
+            let handle = self.handle(site, src, false, props)?;
+            let result = self.s.op(self.cur, "getDimensions", Attr::ReadOnly, dims, 72, &[handle, mip]);
+            return Ok(std::array::from_fn(|ch| self.s.m.extract(self.cur, result, ch as u32)));
+        }
+
+        let active = self.begin_guarded(guard);
+        let index = self.lane_heap_index(src, false)?;
+        let entry = self.cur;
+        let query = self.s.m.new_block();
+        let done = self.s.m.new_block();
+        self.s.m.terminate(entry, Term::Br(query));
+        self.s.flags |= flags::WAVE_OPS;
+
+        let pending = self.s.m.phi(query, self.s.t.i1);
+        let values = [0; 4].map(|_| self.s.m.phi(query, i32t));
+        let ignored = self.s.m.i32(u32::MAX);
+        let candidate = self.s.m.select(query, pending, index, ignored);
+        let min = self.s.m.i8(2);
+        let unsigned = self.s.m.i8(1);
+        let selected = self.s.op(query, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[candidate, min, unsigned]);
+        // Every iteration has a pending lane. The sentinel cannot add a
+        // descriptor to the original indices admitted by the Resource Ledger.
+        self.s.m.tag(selected, Tag::PartitionedTextureIndex);
+        let handle = self.s.heap_handle_at(query, selected, false, false, props, false);
+        let result = self.s.op(query, "getDimensions", Attr::ReadOnly, dims, 72, &[handle, mip]);
+        let waiting = self.s.m.cmp(query, pred::NE, selected, index);
+        let remaining = self.s.m.bin(query, Bin::And, pending, waiting);
+        let more = self.s.op(query, "waveAnyTrue", Attr::NoUnwind, self.s.t.i1, 113, &[remaining]);
+        let yes = self.s.m.bool(true);
+        self.s.m.set_phi(pending, vec![(yes, entry), (remaining, query)]);
+        let no = self.s.m.bool(false);
+        let matching = self.s.m.cmp(query, pred::EQ, waiting, no);
+        let matching = self.s.m.bin(query, Bin::And, pending, matching);
+        let zero = self.s.m.i32(0);
+        let finished: [_; 4] = std::array::from_fn(|ch| {
+            let read = self.s.m.extract(query, result, ch as u32);
+            let value = self.s.m.select(query, matching, read, values[ch]);
+            self.s.m.set_phi(values[ch], vec![(zero, entry), (value, query)]);
+            (value, zero)
         });
-        (dir, slice)
+        self.s.m.terminate(query, Term::CondBr(more, query, done));
+        self.cur = done;
+        self.end_guarded(active, &finished).try_into().map_err(|_| "a texture dimensions result")
     }
 
     /// Gen9 formatted loads return integer bits or converted float bits according to
@@ -14640,21 +14698,66 @@ impl<'a> Lower<'a> {
     /// Windows DXIL requires a typed UAV's width and numeric kind at each
     /// store. Use the same slot for the view word and the native descriptor.
     fn formatted_buffer_store(&mut self, src: &Source, index: V, values: &[V], guard: Option<V>, uav: u32) -> Result<bool, Why> {
-        use super::shader::{SLOT_TABLE_STRIDES, VIEW_COMPONENT_SHIFT, VIEW_INTEGER, VIEW_SIGNED};
+        use super::shader::SLOT_TABLE_STRIDES;
         let Source::Loaded { load, first } = src else { return Ok(false) };
         let slot = self.heap_index(*load, *first, false)?;
         let nonuniform = self.x.res.waterfall.loads.contains(load);
         let word = self.slot_word_at(slot, SLOT_TABLE_STRIDES);
+        let undef = self.s.m.undef(self.s.t.i32);
+        self.formatted_store((slot, nonuniform, word), &[index, undef], values, guard, 10 | uav);
+        Ok(true)
+    }
+
+    /// Gen9 can merge a UINT store and a float store into the same MIMG
+    /// instruction. The descriptor selected on that path controls the store,
+    /// even when the data registers are bit-identical.
+    fn formatted_merged_texture_store(&mut self, src: &Source, coords: &[V], values: &[V], guard: Option<V>,
+        props: u32,
+    ) -> Result<bool, Why> {
+        use super::shader::{SLOT_STRIDES, SLOT_TABLE_STRIDES};
+        let word_slot = |source: &Source| {
+            let Source::Loaded { load, .. } = source else { return None };
+            match self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param))?.root {
+                RootType::Table => Some(SLOT_TABLE_STRIDES),
+                RootType::ResourceHeap => Some(SLOT_STRIDES),
+                _ => None,
+            }
+        };
+        let leaves = src.leaves();
+        let Some(srv) = leaves.first().and_then(|leaf| word_slot(leaf)) else { return Ok(false) };
+        if leaves.iter().any(|leaf| word_slot(leaf) != Some(srv)) { return Ok(false) }
+        let slot = match src {
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => self.selected_heap_index(*scc, args, false)?.0,
+            _ => return Ok(false),
+        };
+        let word = self.slot_word_at(slot, srv);
+        self.formatted_store((slot, false, word), coords, values, guard, props);
+        Ok(true)
+    }
+
+    fn formatted_store(&mut self, (slot, nonuniform, word): (V, bool, V), coords: &[V], values: &[V],
+        guard: Option<V>, resource: u32,
+    ) {
+        use super::shader::{VIEW_COMPONENT_SHIFT, VIEW_INTEGER, VIEW_SIGNED};
         let shift = self.s.m.i32(VIEW_COMPONENT_SHIFT);
         let selector = self.s.m.bin(self.cur, Bin::LShr, word, shift);
         let access = self.begin_guarded(guard);
-        let float_values: Vec<_> = values.iter().map(|&value| self.as_float(value)).collect();
-        let coord_undef = self.s.m.undef(self.s.t.i32);
+        let buffer = resource & 0xfff == 10;
+        let float_values: Vec<_> = values.iter().map(|&value| {
+            let value = self.as_float(value);
+            if buffer { value } else { self.scrub_nan(value) }
+        }).collect();
+        let (opcode, float_store, int_store) = if buffer {
+            (69, "bufferStore.f32", "bufferStore.i32")
+        } else {
+            (67, "textureStore.f32", "textureStore.i32")
+        };
         let join = self.s.m.new_block();
         for (kind, component, name, data) in [
-            (0, 9, "bufferStore.f32", float_values.as_slice()),
-            (VIEW_INTEGER, 5, "bufferStore.i32", values),
-            (VIEW_INTEGER | VIEW_SIGNED, 4, "bufferStore.i32", values),
+            (0, 9, float_store, float_values.as_slice()),
+            (VIEW_INTEGER, 5, int_store, values),
+            (VIEW_INTEGER | VIEW_SIGNED, 4, int_store, values),
         ] {
             for width in 1..=4usize {
                 let key = self.s.m.i32((kind >> VIEW_COMPONENT_SHIFT) | (width as u32 & 3));
@@ -14663,15 +14766,18 @@ impl<'a> Lower<'a> {
                 let next = self.s.m.new_block();
                 self.s.m.terminate(self.cur, Term::CondBr(selected, store, next));
                 self.cur = store;
-                let props = (10 | uav, (width as u32) << 8 | component);
+                let props = (resource, (width as u32) << 8 | component);
                 let handle = self.s.heap_handle_at(store, slot, false, nonuniform, props, false);
-                // Windows DXC uses the full mask even on a narrow typed
-                // buffer and pads absent values with the first component.
+                // Windows DXC uses the full mask for a narrow typed store
+                // and pads absent values with the first component.
                 let mask = self.s.m.i8(15);
-                let first = data[0];
-                let mut args = [handle, index, coord_undef, first, first, first, first, mask];
-                args[3..3 + width].copy_from_slice(&data[..width]);
-                let call = self.s.op(store, name, Attr::NoUnwind, self.s.t.void, 69, &args);
+                let mut args = Vec::with_capacity(1 + coords.len() + 5);
+                args.push(handle);
+                args.extend_from_slice(coords);
+                args.extend_from_slice(&data[..width]);
+                args.extend(std::iter::repeat_n(data[0], 4 - width));
+                args.push(mask);
+                let call = self.s.op(store, name, Attr::NoUnwind, self.s.t.void, opcode, &args);
                 self.s.m.tag(call, Tag::TypedByView);
                 self.s.m.terminate(store, Term::Br(join));
                 self.cur = next;
@@ -14680,7 +14786,6 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::Br(join));
         self.cur = join;
         self.end_guarded(access, &[]);
-        Ok(true)
     }
 
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {

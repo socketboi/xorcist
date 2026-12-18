@@ -104,18 +104,21 @@ impl Backing {
         aliases_generation: Arc<AtomicU64>,
         tiles: Arc<PhysicalOrders>,
         source: crate::inplace::Placed,
-    ) -> Option<Arc<Self>> {
+    ) -> windows::core::Result<Arc<Self>> {
         // One heap of 64 KiB for the page. A device-local one costs 250 KB of video memory
         // on a Radeon 780M, a heap in the PC's memory its own 64 KiB (1,000 of each:
         // `pagebuf::tests::small_heaps_cost_more_video_memory_than_their_size`), and where the
         // card and the CPU share one memory pool the card's memory is the PC's memory anyway.
-        let local = !crate::host::host().is_some_and(|host| host.unified_memory());
-        let heap = crate::pagebuf::tile_heap(device, local, TILE)?;
+        // The native capture fixture owns a device without a runtime Host.
+        // Initialising the Host here could enable the debug layer after
+        // device creation, removing the caller's live device.
+        let (unified, _) = crate::host::query_memory_architecture(device)?;
+        let heap = crate::pagebuf::tile_heap(device, !unified, TILE)?;
         crate::cardledger::heap(&heap, crate::cardledger::Kind::Shared);
         crate::cardledger::shared_use(&heap, crate::cardledger::Use::PageTile);
         #[cfg(test)]
         measurements::ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        Some(Arc::new(Self {
+        Ok(Arc::new(Self {
             _residency: crate::residency::trace::ORDINARY_BACKING.hold(TILE),
             generation: section.generation(),
             content,
@@ -1164,7 +1167,7 @@ pub(crate) fn section_texture(address: u64, size: u64) -> Option<Arc<Region>> {
     {
         let _retain = crate::watch::title_memory_reading_of(start, bytes);
         for first in 0..tiles {
-            let backing = crate::inplace::native_buffer_tile(&host.device, address + u64::from(first) * TILE)?;
+            let backing = crate::inplace::native_buffer_tile(&host.device, address + u64::from(first) * TILE).ok()?;
             mappings.push(Update { target: target.clone(), first, count: 1,
                 source: MappingSource::Physical(Some(Page { backing, index: 0 })), repeated: false });
         }
@@ -1190,7 +1193,7 @@ pub fn allocate_vram_page_pool(address: u64, size: u64) -> Option<Arc<Region>> {
 fn allocate_page_pool(address: u64, size: u64, local: bool) -> Option<Arc<Region>> {
     let device = &crate::host::host()?.device;
     size_in_pages(address, size)?;
-    let heap = crate::pagebuf::tile_heap(device, local, size)?;
+    let heap = crate::pagebuf::tile_heap(device, local, size).ok()?;
     let cpu = if local {
         None
     } else {
@@ -1522,7 +1525,7 @@ fn prepare_native(plan: &[PageMapping]) -> Result<Vec<Update>, HRESULT> {
         let _retain = crate::watch::title_memory_reading();
         for offset in 0..if repeated { 1 } else { count } {
             let backing = crate::inplace::native_buffer_tile(&host.device, at + u64::from(offset) * TILE)
-                .ok_or(E_INVALIDARG)?;
+                .map_err(|_| E_INVALIDARG)?;
             updates.push(Update {
                 target: target.clone(), first: first + offset,
                 count: if repeated { count } else { 1 },
@@ -4519,6 +4522,10 @@ impl OrdinarySectionFixture {
         self.view.Value as u64 + offset as u64
     }
 
+    pub(crate) fn publish_view(&self, address: usize, bytes: usize, offset: u64) {
+        crate::inplace::title_memory_view(address, bytes, self.handle as usize, offset);
+    }
+
     pub(crate) fn alias_address(&mut self) -> u64 {
         use windows_sys::Win32::System::Memory::*;
         let alias = self.alias.get_or_insert_with(|| unsafe {
@@ -4610,8 +4617,9 @@ pub(crate) fn warm_ordinary_capture_fixture(
     let mut pending = Pending { _residency: None, value: 1, _targets: Vec::new(), _old: Vec::new(), _upload: None, dma: None, compute: None };
     for &(region, address) in regions {
         for first in 0..(region.size / TILE) as u32 {
-            let backing = crate::inplace::native_buffer_tile(device, address + u64::from(first) * TILE)
-                .ok_or_else(|| anyhow::anyhow!("could not import ordinary XMem tile"))?;
+            let tile = address + u64::from(first) * TILE;
+            let backing = crate::inplace::native_buffer_tile(device, tile)
+                .map_err(|error| anyhow::anyhow!("could not import ordinary XMem tile {tile:#x}: {}", error.report().1))?;
             Update { target: region.clone(), first, count: 1, source: MappingSource::Physical(Some(Page { backing, index: 0 })), repeated: false }
                 .apply(queue, mapping_generation(), None, &mut pending);
         }

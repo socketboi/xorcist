@@ -80,6 +80,12 @@ impl FrameLog {
         let host_row = self.bench.next_row();
         let sample = sample(self.bench, host_row, presented.present);
         let row = self.build(now, host_row, presented, sample);
+        #[cfg(feature = "diagnostics")]
+        {
+            let draws = row.get(C::Draws).unwrap_or_default();
+            crate::bindless_snapshot::measure_present(presented.present, draws);
+            crate::timeline::host_presented(presented.present, draws);
+        }
         self.bench.send(row);
     }
 

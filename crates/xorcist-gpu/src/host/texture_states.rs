@@ -31,6 +31,17 @@ impl States {
         }
         self.textures.get(key)
     }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn pass_sample_state(&self, resource: &ID3D12Resource, plane: Option<crate::capture::pass::Plane>) -> Option<(u32, u64)> {
+        let (key, (_, state, texture)) = self.textures.iter()
+            .find(|(_, bound)| bound.2.texture == *resource)?;
+        let state = match self.split_depth.get(key) {
+            Some(planes) => planes[plane? as usize],
+            None => *state,
+        };
+        Some((state, texture.serial))
+    }
 }
 
 impl Trim for States {

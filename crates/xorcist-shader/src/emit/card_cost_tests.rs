@@ -11,9 +11,9 @@ use super::lower;
 #[test]
 #[ignore]
 fn translate_hot_programs() {
-    let Some(dir) = std::env::var_os("CARD_COST_DIR").map(std::path::PathBuf::from) else {
-        return;
-    };
+    let dir = std::env::var_os("CARD_COST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Projects\NovaGPT\projects\Xorcist\target\bench\shaders"));
     let Some(out) = std::env::var_os("CARD_COST_OUT").map(std::path::PathBuf::from) else {
         eprintln!("no CARD_COST_OUT; skipped");
         return;

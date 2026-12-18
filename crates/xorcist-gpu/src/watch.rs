@@ -1419,6 +1419,17 @@ fn res_probe_page(page: usize, want: usize) -> (usize, ResSpan, bool) {
     };
     let alloc_base = info.AllocationBase as usize;
     if watchable {
+        // Write-watch belongs to the allocation. Read its bounds once even
+        // when protection guards divide it into many VirtualQuery regions.
+        PROBE_QUERIES.with(|q| q.set(q.get() + 1));
+        if alloc_base.is_multiple_of(PAGE)
+            && let Some((base, end)) = crate::memcalls::sys::private_allocation(page * PAGE)
+            && base == alloc_base && end / PAGE > page
+        {
+            let (start, end) = if res_bounded() { (page, (end / PAGE).min(want)) }
+                else { (base / PAGE, end / PAGE) };
+            return (start, ResSpan { end, watchable: true, res_id: base / PAGE }, true);
+        }
         if res_bounded() {
             // Only as far as the piece asked about reaches: the regions of a
             // reservation of gigabytes are many where blocks are guarded.

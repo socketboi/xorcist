@@ -36,18 +36,20 @@ impl super::Host {
     pub(crate) fn memory_architecture(&self) -> Option<(bool, bool)> {
         static ARCHITECTURE: OnceLock<Option<(bool, bool)>> = OnceLock::new();
         *ARCHITECTURE.get_or_init(|| {
-            let mut data = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-            // SAFETY: a plain query into a struct of its own size.
-            unsafe {
-                self.device
-                    .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut data).cast(), size_of_val(&data) as u32)
-                    .ok()?;
-            }
-            let architecture = (data.UMA.as_bool(), data.CacheCoherentUMA.as_bool());
+            let architecture = query_memory_architecture(&self.device).ok()?;
             tracing::info!(unified = architecture.0, coherent = architecture.1, "the card's memory architecture");
             Some(architecture)
         })
     }
+}
+
+pub(crate) fn query_memory_architecture(device: &ID3D12Device) -> windows::core::Result<(bool, bool)> {
+    let mut data = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: a plain query into a struct of its own size for node zero.
+    unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut data).cast(), size_of_val(&data) as u32)?;
+    }
+    Ok((data.UMA.as_bool(), data.CacheCoherentUMA.as_bool()))
 }
 
 pub(super) fn report_pressure(frame: u64, memory: [u64; 4]) {
@@ -77,9 +79,10 @@ fn reclaim_spares(reason: &'static str, reclaim: Reclaim) -> Option<u64> {
         let spare = super::free_all_spares();
         let (shared, card) = crate::ahead::release_idle();
         let (_, empty_heaps) = crate::pool::release_empty_texture_blocks();
+        let rt_spares = if matches!(reclaim, Reclaim::Proactive) { 0 } else { crate::hwrt::release_idle_leases() };
         spare + shared + card + empty_heaps + super::uav_pool::trim_uav_spare_to(0)
             + crate::pool::release_empty_staging_blocks(!matches!(reclaim, Reclaim::Proactive))
-            + crate::texture::trim_spare_linear() + crate::texback::trim_read_backs()
+            + crate::texture::trim_spare_linear() + crate::texback::trim_read_backs() + rt_spares
     });
     let reclaimed = released.unwrap_or(nominal);
     // A native reference can be the final owner with the ledger disabled.

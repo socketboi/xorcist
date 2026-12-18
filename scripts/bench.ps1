@@ -142,6 +142,8 @@ param(
     [string]$Out,
     # The title's executable (default: the one .exe in game_dir).
     [string]$Exe,
+    # Exact diagnostics executable for a comparison across hosts.
+    [string]$Runtime,
     # Build the diagnostics build first.
     [switch]$Build,
     # Walk the first-boot screens of a profile with no saves.
@@ -154,7 +156,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$xorcist = Join-Path $root 'target\diag\xorcist.exe'
+$xorcist = if ($Runtime) { (Resolve-Path -LiteralPath $Runtime).Path } else { Join-Path $root 'target\diag\xorcist.exe' }
+if ($Runtime -and ($Build -or (Split-Path -Leaf $xorcist) -ne 'xorcist.exe')) {
+    throw '-Runtime must name an existing xorcist.exe and cannot be combined with -Build'
+}
 $invariant = [Globalization.CultureInfo]::InvariantCulture
 if ($Switches -isnot [hashtable]) {
     $table = @{}
@@ -721,7 +726,7 @@ if ($From) {
 if ($Build) {
     Push-Location $root
     try {
-        cargo build --profile diag -p xorcist --features diagnostics
+        cargo build --locked --profile diag -p xorcist --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw 'build failed' }
     } finally { Pop-Location }
 }
@@ -828,7 +833,8 @@ $config = [ordered]@{
 
 # `play` reads the F1 menu's saved choices over its options (settings() in play.rs).
 $menuNotes = New-Object System.Collections.Generic.List[string]
-$menuFile = Join-Path $env:LOCALAPPDATA 'xorcist\xorcist-settings.txt'
+$menuHome = if ($env:XORCIST_HOME) { $env:XORCIST_HOME } else { Join-Path $env:LOCALAPPDATA 'xorcist' }
+$menuFile = Join-Path $menuHome 'xorcist-settings.txt'
 if (Test-Path -LiteralPath $menuFile) {
     $saved = @{}
     foreach ($l in Get-Content -LiteralPath $menuFile) {
@@ -1099,8 +1105,8 @@ try {
         Watch-Log
         $t = ((Get-Date) - $launched).TotalSeconds
         if ($proc.HasExited) { $exit = $proc.ExitCode; break }
-        # The title runs in a process `xorcist run` starts: the largest one.
-        $title = Get-Process -Name xorcist -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1
+        # `play` loads the title in this process. Ignore other local runs.
+        $title = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
         $mem = if ($title) { $title.PrivateMemorySize64 } else { 0 }
         if ($mem -gt $peak) { $peak = $mem }
         if ($SampleEvery -gt 0 -and $t - $lastSample -ge $SampleEvery) { Add-Sample $title; $lastSample = $t }
@@ -1137,9 +1143,8 @@ try {
     # Stopping the title must not keep the variables from being put back.
     try {
         if ($proc -and -not $proc.HasExited) {
-            Get-Process -Name xorcist -ErrorAction SilentlyContinue |
-                Where-Object { $_.Id -eq $proc.Id -or $_.StartTime -ge $launched } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
+            # Include an in-flight child preload, and keep other Xorcist sessions alive.
+            & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /PID $proc.Id /T /F | Out-Null
             if (-not $proc.WaitForExit(30000)) { Write-Warning 'the title did not exit within 30 s of being stopped' }
         }
     } catch {

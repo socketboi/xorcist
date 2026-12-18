@@ -16,45 +16,7 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
-    let table = |user_data: u8| RootParam {
-        root: RootType::Table,
-        table_offset_dwords: 0,
-        sgprs: 1,
-        base_register: 0,
-        user_data,
-        slot: user_data,
-    };
-    let range = |kind, table_offset_dwords, dwords, stride, user_data| UsedResource {
-        kind,
-        root: RootType::Table,
-        table_offset_dwords,
-        lower_bound: 0,
-        stride,
-        dwords,
-        user_data,
-        slot: user_data,
-    };
-    let views = if buffers {
-        range(ResourceType::Srv, 0, 4, 4, 0)
-    } else {
-        range(ResourceType::Srv, 0, 8, 0, 0)
-    };
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 32,
-        layout: vec![table(0), table(1)],
-        used: vec![
-            views,
-            range(ResourceType::Uav, 16, 4, 0, 0),
-            range(ResourceType::Sampler, 0, 4, 0, 1),
-        ],
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
-            threads: [32, 1, 1],
-        }),
-        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
+    let native = native(words, buffers, false);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
@@ -86,19 +48,69 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
     };
+    validate(&shader);
+    shader
+}
+
+fn native(words: &[u32], buffers: bool, wave64: bool) -> NativeProgram {
+    let table = |user_data: u8| RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot: user_data,
+    };
+    let range = |kind, table_offset_dwords, dwords, stride, user_data| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data,
+        slot: user_data,
+    };
+    let views = if buffers {
+        range(ResourceType::Srv, 0, 4, 4, 0)
+    } else {
+        range(ResourceType::Srv, 0, 8, 0, 0)
+    };
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 32,
+        layout: vec![table(0), table(1)],
+        used: vec![
+            views,
+            range(ResourceType::Uav, 16, 4, 0, 0),
+            range(ResourceType::Sampler, 0, 4, 0, 1),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 2 << 1,
+            threads: [if wave64 { 64 } else { 32 }, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+fn validate(shader: &HostShader) {
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
             .expect("DXIL validation failed");
     } else {
         eprintln!("no dxil.dll; validation skipped");
     }
-    shader
 }
 
 /// Runs `shader` with `views` at heap indices 0.. (the UAV last) on the
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_at_width(shader, views, None)
+}
+
+fn run_at_width(shader: &HostShader, views: &[View], width: Option<u32>) -> Vec<(&'static str, Vec<u32>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -123,6 +135,19 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 continue;
             }
         };
+        if let Some(width) = width {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            // SAFETY: the feature query can write the OPTIONS1 structure.
+            let waves = unsafe {
+                host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut options).cast(), size_of_val(&options) as u32)
+            };
+            if waves.is_err() || !options.WaveOps.as_bool()
+                || !(options.WaveLaneCountMin..=options.WaveLaneCountMax).contains(&width)
+            {
+                eprintln!("{label}: native Wave{width} unavailable");
+                continue;
+            }
+        }
         let (root, pso) = match host.compute_pipeline(shader) {
             Ok(p) => p,
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
@@ -174,6 +199,70 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
         // Lanes below 16 took the first texture, the others the second.
         let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
         assert_eq!(red, want, "{label}");
+    }
+}
+
+#[test]
+fn paired_wave64_sampling_keeps_both_texture_cohorts() {
+    use super::wave_cfg::{self, Mode};
+    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+
+    // Use full mask pairs and put the first cohort across the half-wave
+    // boundary. The descriptor dwords and image instruction are unchanged.
+    let mut code: Vec<_> = WATERFALL_JOINED_WAVE32.iter().map(|&word| match word {
+        0x7D88_0090 => 0x7D88_00B0, // v_cmp_gt_u32 vcc, 48, v0
+        0xBE94_3C6A => 0xBE94_246A, // s_and_saveexec_b64 s[20:21], vcc
+        0x8914_147E => 0x8994_147E, // s_xor_b64 s[20:21], exec, s[20:21]
+        0xBE94_3D14 => 0xBE94_2514, // s_or_saveexec_b64 s[20:21], s[20:21]
+        0x897E_147E => 0x89FE_147E, // s_xor_b64 exec, exec, s[20:21]
+        0x887E_147E => 0x88FE_147E, // s_or_b64 exec, exec, s[20:21]
+        0xBE97_037E => 0xBE96_047E, // s_mov_b64 s[22:23], exec
+        0xD4E2_0015 => 0xD4E2_0014, // compare result in s[20:21]
+        0xD4E2_0016 => 0xD4E2_0018, // compare result in s[24:25]
+        0x8715_1615 => 0x8794_1814, // s_and_b64 s[20:21], s[20:21], s[24:25]
+        0xBE95_3C15 => 0xBE94_2414, // s_and_saveexec_b64 s[20:21], s[20:21]
+        0x897E_157E => 0x89FE_147E, // s_xor_b64 exec, exec, s[20:21]
+        0xBEFE_0317 => 0xBEFE_0416, // s_mov_b64 exec, s[22:23]
+        _ => word,
+    }).collect();
+    let save = code.iter().position(|&word| word == 0xBE96_047E).unwrap();
+    code.splice(save..save, [
+        0x7E18_0280, // v_mov_b32 v12, 0 (unchanged for unselected lanes)
+        0x7D88_00B9, // v_cmp_gt_u32 vcc, 57, v0
+        0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+    ]);
+    let restore = code.iter().position(|&word| word == 0xBEFE_0416).unwrap();
+    code.insert(restore, 0xBF82_0000); // s_branch to the shared mask restore
+    code.insert(restore + 2, 0xBEFE_0402); // s_mov_b64 exec, s[2:3]
+    let container = crate::dxbc::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let mip_chain = |base| {
+        [16, 4, 1].into_iter().zip([base, base + 1.0, base + 2.0])
+            .flat_map(|(texels, red)| std::iter::repeat_n([red, 0.0, 0.0, 1.0], texels)).collect::<Vec<_>>()
+    };
+    let first = mip_chain(1.0);
+    let second = mip_chain(4.0);
+    let views = [View::TextureMips(4, 4, 3, &first), View::TextureMips(4, 4, 3, &second), View::RawUav(64)];
+    let sample = code.iter().position(|&word| word == 0xF09C_0F08).unwrap();
+    // Both coordinates equal the lane index. In the implicit case their
+    // differences across a quad select the smallest mip of each texture.
+    for (opcode, mip) in [(0xF09C_0F08, 0.0f32), (0xF080_0F08, 2.0)] {
+        code[sample] = opcode;
+        let native = native(&code, false, true);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("guest IR");
+        let expected: Vec<_> = (0..64).map(|lane| match lane {
+            0..48 => 1.0 + mip,
+            48..57 => 4.0 + mip,
+            _ => 0.0,
+        }.to_bits()).collect();
+        for (mode, width) in [(Mode::Native, 64), (Mode::PairedSelective, 32)] {
+            let report = wave_cfg::emit(&container, &native, &p, mode).unwrap_or_else(|error| panic!("{mode:?}: {error}"));
+            assert_eq!(report.width, width);
+            validate(&report.shader);
+            for (adapter, output) in run_at_width(&report.shader, &views, Some(width)) {
+                assert_eq!(output, expected, "{adapter}: {mode:?} mip {mip}");
+                eprintln!("{adapter}: {mode:?} matched all 64 texture selections at mip {mip}");
+            }
+        }
     }
 }
 

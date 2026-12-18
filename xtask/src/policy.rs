@@ -23,6 +23,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
+    ".kilocodeignore",
     ".gitattributes",
     ".editorconfig",
     ".xorcist-root",
@@ -266,7 +267,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // They pass the same size, text, and embedded data checks as other source.
     let allowed = path == "bindings.ini"
         || matches!(path, "tests/conformance/graphics/reference.cpp" | "tests/conformance/memory/reference.cpp"
-            | "scripts/dxr-probe/probe.cpp"
+            | "scripts/dxr-probe/probe.cpp" | "scripts/dxr-probe/gdkx-cpu-traversal.cpp"
             | "scripts/dxr-probe/gen9-offline.cpp" | "scripts/dxr-probe/gen9-scene.cpp"
             | "scripts/xg-oracles/probe.cpp" | "scripts/bindless-probe/probe.cpp")
         || ALLOWED_NAMES.contains(&name)

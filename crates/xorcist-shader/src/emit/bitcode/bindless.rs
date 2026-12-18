@@ -286,6 +286,8 @@ impl Module {
                     (Some(216), 0x1002) if matches!(component, 0x105 | 0x405) => HeapReadKind::UintTexture2DUav,
                     (Some(216), 0x1002) if component == 0x107 => HeapReadKind::Uint64Texture2DUav,
                     (Some(216), 0x1002) if component == 0x409 => HeapReadKind::FloatTexture2DUav,
+                    (Some(216), 0x1002) if (1..=4).contains(&(component >> 8))
+                        && matches!(component & 0xff, 4 | 5 | 9) => HeapReadKind::FormattedTexture2DUavStore,
                     (Some(216), 13) => HeapReadKind::Constant,
                     _ => return None,
                 };
@@ -349,6 +351,9 @@ impl Module {
                     67 => name == "dx.op.textureStore.f32",
                     _ => false,
                 },
+                HeapReadKind::FormattedTexture2DUavStore => opcode == 67
+                    && self.tags.get(&id) == Some(&Tag::TypedByView)
+                    && matches!(name.as_str(), "dx.op.textureStore.f32" | "dx.op.textureStore.i32"),
                 HeapReadKind::UintTexture2D => opcode == 66 && name == "dx.op.textureLoad.i32",
                 HeapReadKind::Typed(component) => opcode == 68 && match component {
                     TypedComponent::Float => matches!(name.as_str(), "dx.op.bufferLoad.f16" | "dx.op.bufferLoad.f32"),
@@ -439,6 +444,8 @@ impl Module {
                 HeapReadKind::ByteOrTexture2DUav
             } else if formatted_store {
                 HeapReadKind::FormattedUavStore
+            } else if typed_by_view && opcode == 67 && kind.is_texture_uav() {
+                HeapReadKind::FormattedTexture2DUavStore
             } else if typed_by_view {
                 HeapReadKind::Typed(TypedComponent::FromView)
             } else {
@@ -644,7 +651,7 @@ impl Module {
                 {
                     return Some(index);
                 }
-                let values = self.phi_values(value);
+                let values = self.phi_values(value, |_| true);
                 let (&first, rest) = values.split_first()?;
                 let mut index = operand(first, mask)?;
                 for &value in rest {
@@ -835,6 +842,82 @@ impl Module {
         let Op::Call(function, args) = &self.insts[id as usize].op else { return None };
         let (&first, args) = args.split_first()?;
         (self.funcs[*function as usize].name == name && self.int_value(first) == Some(opcode)).then_some(args)
+    }
+
+    /// Recover the three source values of the lowered median, including the
+    /// original integer NaN tests. Each source enters the selector proof once.
+    fn selector_median(&self, value: V) -> Option<[V; 3]> {
+        let V::Inst(id) = value else { return None };
+        let Op::Select(nan, least, median) = self.insts[id as usize].op else { return None };
+        let min = |v| self.float_intrinsic(v, "dx.op.binary.f32", 36);
+        let max = |v| self.float_intrinsic(v, "dx.op.binary.f32", 35);
+        let &[lo, c] = min(least)? else { return None };
+        let &[a, b] = min(lo)? else { return None };
+        let &[low, cap] = max(median)? else { return None };
+        let &[high, third] = min(cap)? else { return None };
+        if low != lo || third != c || ![[a, b], [b, a]].iter().any(|pair| max(high) == Some(pair)) { return None }
+
+        let values = [a, b, c];
+        let bitcast = |value, input| matches!(value, V::Inst(id)
+            if matches!(self.insts[id as usize].op, Op::Cast(Cast::Bitcast, source) if source == input));
+        let mut checked = [false; 3];
+        let mut tests = vec![nan];
+        for _ in 0..5 {
+            let Some(test) = tests.pop() else { break };
+            if self.int_value(test) == Some(0) { continue }
+            let V::Inst(test) = test else { return None };
+            match self.insts[test as usize].op {
+                Op::Bin(Bin::Or, x, y) => tests.extend([x, y]),
+                Op::Cmp(pred::IUGT, V::Inst(abs), inf) if self.int_value(inf) == Some(0x7f80_0000) => {
+                    let Op::Bin(Bin::And, bits, mask) = self.insts[abs as usize].op else { return None };
+                    if self.int_value(mask) != Some(0x7fff_ffff) { return None }
+                    let matches = values.map(|v| bitcast(bits, v) || bitcast(v, bits));
+                    if !matches.contains(&true) { return None }
+                    checked = std::array::from_fn(|i| checked[i] || matches[i]);
+                }
+                _ => return None,
+            }
+        }
+        (tests.is_empty() && values.iter().zip(checked).all(|(&v, seen)| seen || self.float_k(v).is_some_and(|k| !k.is_nan())))
+            .then_some(values)
+    }
+
+    fn push_selector_float(
+        &self, value: V, out: &mut Vec<IndexOp>, depth: u8, remaining: &mut u8, context: Option<IndexContext<'_>>,
+    ) -> Option<()> {
+        if depth >= 24 || self.types[self.type_of(value).0 as usize] != TypeDef::Float { return None }
+        *remaining = remaining.checked_sub(1)?;
+        if let Some(value) = self.float_k(value) {
+            out.push(IndexOp::Constant(value.to_bits()));
+            return Some(());
+        }
+        let V::Inst(id) = value else { return None };
+        let (op, first, second, third) = match self.insts[id as usize].op {
+            Op::Cast(cast @ (Cast::Bitcast | Cast::UiToFp), source) if self.types[self.type_of(source).0 as usize] == TypeDef::Int(32) => {
+                self.push_index(source, out, depth + 1, remaining, true, context)?;
+                if cast == Cast::UiToFp { out.push(IndexOp::UintToFloat); }
+                return Some(());
+            }
+            Op::Bin(Bin::Add, a, b) => (IndexOp::FloatAdd, a, b, None),
+            Op::Select(..) => {
+                let [a, b, c] = self.selector_median(value)?;
+                (IndexOp::FloatMedian, a, b, Some(c))
+            }
+            Op::Call(..) => {
+                if let Some(&[a, b]) = self.float_intrinsic(value, "dx.op.binary.f32", 35) {
+                    (IndexOp::FloatMax, a, b, None)
+                } else {
+                    let &[a, b] = self.float_intrinsic(value, "dx.op.binary.f32", 36)? else { return None };
+                    (IndexOp::FloatMin, a, b, None)
+                }
+            }
+            _ => return None,
+        };
+        for arg in [first, second].into_iter().chain(third) {
+            self.push_selector_float(arg, out, depth + 1, remaining, context)?;
+        }
+        out.push(op);
+        Some(())
     }
 
     fn dominating_conditions<'a>(
@@ -1236,6 +1319,15 @@ impl Module {
             }
             V::Inst(id) => match &self.insts[id as usize].op {
                 Op::Cast(Cast::Bitcast, value) => bounds(*value),
+                Op::Bin(Bin::And, a, b) if *ty == TypeDef::Int(32) => {
+                    // The magnitude bits of nonnegative finite FP32 values
+                    // are ordered as unsigned integers. Intersecting two
+                    // encodings cannot increase either magnitude. A sign
+                    // on zero still represents zero after the intersection.
+                    let (a_min, a_max) = bounds(*a)?;
+                    let (b_min, b_max) = bounds(*b)?;
+                    (a_min >= 0.0 && b_min >= 0.0).then_some((0.0, a_max.min(b_max)))
+                }
                 Op::Select(_, yes, no) => Some(union(bounds(*yes)?, bounds(*no)?)),
                 Op::Phi(incoming) => {
                     let (&(first, _), rest) = incoming.split_first()?;
@@ -1645,6 +1737,16 @@ impl Module {
                 ("dx.op.waveReadLaneFirst.i32", [op, source]) if self.int_value(*op) == Some(118) => *source,
                 ("dx.op.waveReadLaneAt.i32", [op, source, _]) if self.int_value(*op) == Some(117)
                     && self.tags.get(&id) == Some(&Tag::ActiveLaneRead) => *source,
+                ("dx.op.waveActiveOp.i32", [_, V::Inst(candidate), _, _])
+                    if self.tags.get(&id) == Some(&Tag::PartitionedTextureIndex) => {
+                    if let Op::Select(_, source, ignored) = self.insts[*candidate as usize].op
+                        && self.int_value(ignored) == Some(-1)
+                    {
+                        source
+                    } else {
+                        value
+                    }
+                }
                 _ => value,
             },
             Op::Select(_, yes, no) => {
@@ -1655,19 +1757,34 @@ impl Module {
         }
     }
 
-    fn phi_values(&self, root: V) -> Vec<V> {
+    fn phi_values(&self, root: V, mut admits_edge: impl FnMut(usize) -> bool) -> Vec<V> {
         let mut pending = vec![root];
         let mut seen = HashSet::new();
         let mut values = Vec::new();
         while let Some(value) = pending.pop() {
             if !seen.insert(value) { continue }
             if let V::Inst(id) = value && let Op::Phi(incoming) = &self.insts[id as usize].op {
-                pending.extend(incoming.iter().rev().map(|&(value, _)| value));
+                pending.extend(incoming.iter().rev().filter_map(|&(value, from)| admits_edge(from).then_some(value)));
             } else {
                 values.push(value);
             }
         }
         values
+    }
+
+    // Dominating edges of a Phi predecessor and a sampler can disagree on
+    // one SSA predicate. They can only carry different evaluations when
+    // control can return to the block that defines the predicate.
+    fn condition_runs_once(&self, test: V, bounds: &IndexBounds<'_>) -> bool {
+        let V::Inst(id) = test else { return false };
+        let Some(&block) = bounds.blocks.get(id as usize).filter(|&&block| block < self.blocks.len()) else { return false };
+        let mut pending = self.successors(block).to_vec();
+        let mut seen = HashSet::new();
+        while let Some(next) = pending.pop() {
+            if next == block { return false }
+            if seen.insert(next) { pending.extend(self.successors(next).iter().copied()) }
+        }
+        true
     }
 
     /// Record the low bits of a raw view address. Retain the base expression
@@ -1701,9 +1818,38 @@ impl Module {
         }
     }
 
+    /// Recover a record stride expressed as a multiply only when the index
+    /// bound proves that the 32-bit multiply and field addition cannot wrap.
+    /// Include the selected DWORD of a vector load after aligning its base.
+    fn bounded_raw_record_offset(&self, value: V, component: u32, raster: &RasterBounds) -> Option<(u32, u32, u32)> {
+        let constant = |value| self.int_value(value).map(|value| value as u32);
+        let with_constant = |a, b| constant(a).map(|n| (b, n)).or_else(|| constant(b).map(|n| (a, n)));
+        let bin = |value| match value {
+            V::Inst(id) if self.types[self.insts[id as usize].ty.0 as usize] == TypeDef::Int(32) => {
+                match self.insts[id as usize].op { Op::Bin(op, a, b) => Some((op, a, b)), _ => None }
+            }
+            _ => None,
+        };
+        let (op, a, b) = bin(value)?;
+        let value = if op == Bin::And {
+            let (base, mask) = with_constant(a, b)?;
+            if mask != !3 { return None }
+            base
+        } else { value };
+        let (op, a, b) = bin(value)?;
+        let (record, first) = if op == Bin::Add { with_constant(a, b)? } else { (value, 0) };
+        let (Bin::Mul, a, b) = bin(record)? else { return None };
+        let (index, stride) = with_constant(a, b)?;
+        let first = first.checked_add(component * 4)?;
+        if first >= stride || !first.is_multiple_of(4) || !stride.is_multiple_of(4) { return None }
+        let last = self.static_upper(index, &raster.upper, 12)?;
+        last.checked_mul(stride)?.checked_add(first)?;
+        Some((first, stride, last.checked_add(1)?))
+    }
+
     /// Recover the uniform low bits of an aligned address with a varying
-    /// record number. A 32-bit shift contributes zero modulo its stride,
-    /// including when subsequent address arithmetic wraps.
+    /// record number. The power-of-two factor of a shift or multiply still
+    /// divides the product after 32-bit wraparound.
     fn raw_record_residue(&self, value: V, depth: u8, available: u8) -> Option<(HeapIndex, u32)> {
         let depth = depth.checked_sub(1)?;
         let V::Inst(id) = value else { return None };
@@ -1713,6 +1859,10 @@ impl Module {
         match inst.op {
             Op::Bin(Bin::Shl, _, shift) if available != 0 =>
                 Some((HeapIndex(vec![IndexOp::Constant(0)]), 1u32.checked_shl(immediate(shift)?)?)),
+            Op::Bin(Bin::Mul, a, b) if available != 0 => {
+                let stride = 1u32.checked_shl(immediate(a).or_else(|| immediate(b))?.trailing_zeros())?;
+                Some((HeapIndex(vec![IndexOp::Constant(0)]), stride))
+            }
             Op::Bin(Bin::Add, a, b) => [(a, b), (b, a)].into_iter().find_map(|(records, base)| {
                 let (mut origin, stride) = self.raw_record_residue(records, depth, available)?;
                 let used = u8::try_from(origin.0.len()).ok()?.checked_add(1)?;
@@ -1792,6 +1942,12 @@ impl Module {
         if !matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1 | 32)) {
             return None;
         }
+        if allow_dynamic && context.is_none() && self.tags.get(&i) == Some(&Tag::PartitionedTextureIndex) {
+            let source = self.wave_value(value, 1);
+            if source != value {
+                return self.push_index(source, out, depth + 1, remaining, allow_dynamic, context);
+            }
+        }
         if allow_dynamic && let Some(IndexContext { bounds, offset_block: Some(_), guard_loads: true, .. }) = context
             && let Some(bound) = self.uniform_minimum_bound(&inst.op, bounds)
         {
@@ -1805,6 +1961,14 @@ impl Module {
                 Op::Select(test, yes, no) => Some((*test, *yes, *no)),
                 _ => None,
             };
+            if let Some((test, yes, no)) = choice
+                && ctx.offset_block.is_none()
+                && let Some(use_block) = ctx.use_block
+                && let Some((_, taken)) = self.dominating_conditions(use_block, ctx.bounds).find(|&(edge, _)| edge == test)
+                && self.condition_runs_once(test, ctx.bounds)
+            {
+                return self.push_index(if taken { yes } else { no }, out, depth + 1, remaining, allow_dynamic, context);
+            }
             if let Some((test, yes, no)) = choice
                 && let Some(test) = self.sparse_guard_index(test, ctx.bounds, 12)
             {
@@ -1860,6 +2024,25 @@ impl Module {
             out.extend(field.0);
             return Some(());
         }
+        let float = match inst.op {
+            Op::Cast(Cast::FpToUi, source) if self.types[inst.ty.0 as usize] == TypeDef::Int(32) =>
+                Some((IndexOp::FloatToUint, source, None)),
+            Op::Cmp(pred::OEQ, a, b) if self.types[self.type_of(a).0 as usize] == TypeDef::Float =>
+                Some((IndexOp::FloatEq, a, Some(b))),
+            _ => None,
+        };
+        if allow_dynamic && let Some((op, first, second)) = float {
+            let start = out.len();
+            let mut budget = *remaining;
+            let proved = [first].into_iter().chain(second)
+                .all(|arg| self.push_selector_float(arg, out, depth + 1, &mut budget, context).is_some());
+            if proved && HeapIndex(out[start..].to_vec()).dependency() <= IndexDependency::GpuUniform {
+                out.push(op);
+                *remaining = budget;
+                return Some(());
+            }
+            out.truncate(start);
+        }
         if let Some(IndexContext { bounds, offset_block: Some(block), .. }) = context
             && let Some(bound) = self.raw_offset_bound(value, block, bounds, 12)
         {
@@ -1897,7 +2080,7 @@ impl Module {
         {
             let (mut slot, mut bytes) = (Vec::new(), Vec::new());
             self.push_index(descriptor, &mut slot, depth + 1, remaining, allow_dynamic, None)?;
-            let guard = if let Some((byte_offset, load, component)) = byte_offset {
+            let guard = if let Some((byte_offset, load, mut component)) = byte_offset {
                 let address = context.map(|ctx| IndexContext {
                     offset_block: Some(ctx.bounds.blocks[load as usize]), ..ctx
                 });
@@ -1922,17 +2105,25 @@ impl Module {
                         let offset = self.sparse_guard_index(byte_offset, ctx.bounds, 12).filter(|offset|
                             offset.dependency() <= IndexDependency::GpuUniform || offset.has_offset_bound());
                         let offset = if let Some(offset) = offset { offset } else {
-                            if component != 0 { return None }
-                            let (origin, stride, guards) = if let Some((first, stride, record)) = self.raw_record_offset(byte_offset, 8) {
+                            let (origin, stride, records, guards) = if component == 0
+                                && let Some((first, stride, record)) = self.raw_record_offset(byte_offset, 8)
+                            {
                                 let guards = record.map_or_else(Vec::new, |base| self.raw_record_guards(descriptor, base, stride, ctx));
-                                (HeapIndex(vec![IndexOp::Constant(first)]), stride, guards)
+                                (HeapIndex(vec![IndexOp::Constant(first)]), stride, None, guards)
+                            } else if let Some((first, stride, records)) = self.bounded_raw_record_offset(byte_offset, component, ctx.bounds.raster) {
+                                component = 0;
+                                (HeapIndex(vec![IndexOp::Constant(first)]), stride, Some(records), Vec::new())
                             } else {
-                                let (origin, stride) = self.raw_record_residue(byte_offset, 8, remaining.checked_sub(1)?)?;
+                                let (mut origin, stride) = self.raw_record_residue(byte_offset, 8, remaining.checked_sub(1)?)?;
+                                if component != 0 {
+                                    origin.0.extend([IndexOp::Constant(4 * component), IndexOp::Add]);
+                                    component = 0;
+                                }
                                 *remaining = remaining.checked_sub(u8::try_from(origin.0.len()).ok()?)?;
-                                (origin, stride, Vec::new())
+                                (origin, stride, None, Vec::new())
                             };
                             if stride < 4 { return None }
-                            HeapIndex(vec![IndexOp::RawViewOffset { origin: Box::new(origin), stride, guards }])
+                            HeapIndex(vec![IndexOp::RawViewOffset { origin: Box::new(origin), stride, records, guards }])
                         };
                         *remaining = remaining.checked_sub(u8::try_from(offset.0.len()).ok()?)?;
                         bytes = offset.0;
@@ -1974,10 +2165,16 @@ impl Module {
             && let Op::Phi(incoming) = &inst.op
         {
             // A sparse read can retain the union of the incoming addresses.
-            if context.is_some_and(|ctx| ctx.offset_block.is_none()) {
-                // A source can reach many edges of nested Phi nodes. Keep
-                // each source once, without borrowing an edge-specific bound.
-                let values = self.phi_values(value);
+            if let Some(ctx) = context.filter(|ctx| ctx.offset_block.is_none()) {
+                let at_use: HashMap<_, _> = ctx.use_block.into_iter()
+                    .flat_map(|block| self.dominating_conditions(block, ctx.bounds)).collect();
+                let mut once = HashMap::new();
+                let values = self.phi_values(value, |from| {
+                    !self.dominating_conditions(from, ctx.bounds).any(|(test, taken)| {
+                        at_use.get(&test).is_some_and(|&wanted| taken != wanted)
+                            && *once.entry(test).or_insert_with(|| self.condition_runs_once(test, ctx.bounds))
+                    })
+                });
                 let (&first, rest) = values.split_first()?;
                 self.push_index(first, out, depth + 1, remaining, allow_dynamic, context)?;
                 for &value in rest {
@@ -2755,6 +2952,125 @@ fn a_material_type_guard_filters_its_own_record_only() {
 
 #[cfg(test)]
 #[test]
+fn a_bounded_record_stride_preserves_the_field_offsets() {
+    use super::{Attr, Term};
+    use crate::emit::{bindless::RawSelectorInput, shader::Shader};
+
+    let mut shader = Shader::new(false);
+    let block = shader.entry;
+    let slot = shader.m.i32(7);
+    let view = shader.heap_handle_at(block, slot, false, false, (11, 0), true);
+    let lane = shader.op(block, "flattenedThreadIdInGroup.i32", Attr::ReadNone, shader.t.i32, 96, &[]);
+    let last = shader.m.i32(1023);
+    let stride = shader.m.i32(84);
+    let field = shader.m.i32(52);
+    let aligned = shader.m.i32(!3u32);
+    let index = shader.m.bin(block, Bin::And, lane, last);
+    let record = shader.m.bin(block, Bin::Mul, index, stride);
+    let offset = shader.m.bin(block, Bin::Add, record, field);
+    let offset = shader.m.bin(block, Bin::And, offset, aligned);
+    let unknown = shader.m.bin(block, Bin::Mul, lane, stride);
+    let mask = shader.m.i8(1);
+    let undef = shader.m.undef(shader.t.i32);
+    let four = shader.m.i32(4);
+    let vector_mask = shader.m.i8(15);
+    let vector = shader.op(block, "rawBufferLoad.f32", Attr::ReadOnly, shader.t.res_ret, 139,
+        &[view, offset, undef, vector_mask, four]);
+    let word = shader.m.extract(block, vector, 0);
+    let word = shader.m.cast(block, Cast::Bitcast, word, shader.t.i32);
+    let second = shader.m.extract(block, vector, 1);
+    let second = shader.m.cast(block, Cast::Bitcast, second, shader.t.i32);
+    let wrapping_stride = shader.m.i32(152);
+    let wrapping_field = shader.m.i32(36);
+    let wrapping = shader.m.bin(block, Bin::Mul, lane, wrapping_stride);
+    let wrapping = shader.m.bin(block, Bin::Add, wrapping, wrapping_field);
+    let wrapping = shader.m.bin(block, Bin::And, wrapping, aligned);
+    let two_words = shader.op(block, "rawBufferLoad.f32", Attr::ReadOnly, shader.t.res_ret, 139,
+        &[view, wrapping, undef, vector_mask, four]);
+    let wrapped = [0, 1].map(|component| {
+        let word = shader.m.extract(block, two_words, component);
+        shader.m.cast(block, Cast::Bitcast, word, shader.t.i32)
+    });
+    let next_slot = shader.m.i32(11);
+    let next_view = shader.heap_handle_at(block, next_slot, false, false, (11, 0), true);
+    let next_record = shader.m.bin(block, Bin::Mul, word, stride);
+    let next_offset = shader.m.bin(block, Bin::Add, next_record, field);
+    let next_word = shader.op(block, "rawBufferLoad.f32", Attr::ReadOnly, shader.t.res_ret, 139,
+        &[next_view, next_offset, undef, mask, four]);
+    let next_word = shader.m.extract(block, next_word, 0);
+    let next_word = shader.m.cast(block, Cast::Bitcast, next_word, shader.t.i32);
+    shader.m.terminate(block, Term::Ret);
+    let raster = RasterBounds::default();
+    let bounds = IndexBounds { tree: shader.m.dominator_tree(), blocks: vec![block; shader.m.insts.len()], raster: &raster };
+    assert!(shader.m.bounded_raw_record_offset(unknown, 0, &raster).is_none());
+    let index = shader.m.linked_selector_index(word, &bounds, Some(block)).expect("finite record selector");
+    let query = RawSelectorInput { descriptor_index: 7, byte_offset: u32::MAX, constant: false };
+    assert_eq!(index.ready_raw_inputs(&[], |_| None), [query]);
+    let offsets = |bytes| index.ready_raw_inputs(&[], |input| (input == query).then_some(bytes))
+        .into_iter().map(|input| input.byte_offset).collect::<Vec<_>>();
+    assert_eq!(offsets(256), [52, 136, 220, 304]);
+    assert_eq!(offsets(100_000), (0..1024).map(|i| 52 + i * 84).collect::<Vec<_>>());
+
+    let second = shader.m.linked_selector_index(second, &bounds, Some(block)).expect("second DWORD of a finite record");
+    assert_eq!(second.ready_raw_inputs(&[], |_| None), [query]);
+    let offsets = |bytes| second.ready_raw_inputs(&[], |input| (input == query).then_some(bytes))
+        .into_iter().map(|input| input.byte_offset).collect::<Vec<_>>();
+    assert_eq!(offsets(224), [56, 140, 224]); // The last vector starts inside the view.
+    assert_eq!(offsets(100_000), (0..1024).map(|i| 56 + i * 84).collect::<Vec<_>>());
+
+    let wrapped_offsets = wrapped.map(|word| {
+        let index = shader.m.linked_selector_index(word, &bounds, Some(block)).expect("wrapping record selector");
+        index.ready_raw_inputs(&[], |input| (input == query).then_some(20))
+            .into_iter().map(|input| input.byte_offset).collect::<Vec<_>>()
+    });
+    assert_eq!(wrapped_offsets, [vec![4, 12, 20], vec![0, 8, 16, 24]]);
+
+    let nested = shader.m.linked_selector_index(next_word, &bounds, Some(block)).expect("nested record selector");
+    let next = nested.ready_raw_inputs(&[], |input| {
+        if input == query { return Some(100_000) }
+        if input.descriptor_index != 7 { return None }
+        if input.byte_offset == 52 { return Some(u32::MAX) }
+        Some((input.byte_offset - 52) / 84)
+    });
+    assert!(next.iter().all(|input| input.descriptor_index == 11));
+    assert_eq!(next.iter().map(|input| input.byte_offset).collect::<Vec<_>>(),
+        (1..1024).map(|i| 52 + i * 84).chain([0xffff_ffe0]).collect::<Vec<_>>());
+}
+
+#[cfg(test)]
+#[test]
+fn a_repeated_branch_filters_phi_arms_only_for_one_evaluation() {
+    use crate::emit::shader::Shader;
+
+    for cyclic in [false, true] {
+        let mut shader = Shader::new(true);
+        let entry = shader.entry;
+        let [gate, chosen, other, join, sample, end] = std::array::from_fn(|_| shader.m.new_block());
+        shader.m.terminate(entry, Term::Br(gate));
+        let test = shader.op(gate, "isHelperLane.i1", Attr::ReadOnly, shader.t.i1, 221, &[]);
+        shader.m.terminate(gate, Term::CondBr(test, chosen, other));
+        shader.m.terminate(chosen, Term::Br(join));
+        shader.m.terminate(other, Term::Br(join));
+        let selected = shader.m.i32(7);
+        let inactive = shader.m.i32(9);
+        let merged = shader.m.phi(join, shader.t.i32);
+        shader.m.set_phi(merged, vec![(selected, chosen), (inactive, other)]);
+        shader.m.terminate(join, Term::CondBr(test, sample, end));
+        shader.m.terminate(sample, if cyclic { Term::Br(gate) } else { Term::Ret });
+        shader.m.terminate(end, Term::Ret);
+
+        let mut blocks = vec![entry; shader.m.insts.len()];
+        for (block, instructions) in shader.m.blocks.iter().enumerate() {
+            for &id in instructions.phis.iter().chain(&instructions.body) { blocks[id as usize] = block; }
+        }
+        let bounds = IndexBounds { tree: shader.m.dominator_tree(), blocks, raster: &RasterBounds::default() };
+        let proof = shader.m.linked_selector_index(merged, &bounds, Some(sample)).expect("reachable Phi operands");
+        assert_eq!(proof.bounded_candidates_with(&[], 64, |_| None), Some(if cyclic { vec![7, 9] } else { vec![7] }));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn varying_records_preserve_the_uniform_byte_offset_through_address_wrap() {
     use super::{Attr, Term};
     use crate::emit::{bindless::RawSelectorInput, shader::Shader};
@@ -2799,6 +3115,22 @@ fn varying_records_preserve_the_uniform_byte_offset_through_address_wrap() {
     assert_eq!(index.bounded_candidates_with(&[], 3, |input| fetch(input).or(match input.byte_offset {
         12 => Some(501), 28 => Some(709), 44 => Some(0), _ => None,
     })), Some(vec![0, 501, 709]));
+
+    let bytes = 307_200 * 16;
+    let fetch = |input| base(input).or_else(|| (input == queries[0]).then_some(bytes));
+    let words = index.ready_raw_inputs(&[], fetch);
+    assert_eq!(words.len(), 307_201);
+    assert_eq!(words[307_199].byte_offset, bytes - 4);
+    assert_eq!(words[307_200].byte_offset, bytes + 12);
+    let values = |input: RawSelectorInput| fetch(input).or_else(|| {
+        (input.descriptor_index == 7 && input.byte_offset % 16 == 12).then_some(match input.byte_offset {
+            at if at > bytes => 0,
+            at if at == bytes - 4 => 709,
+            _ => 501,
+        })
+    });
+    assert_eq!(index.bounded_candidates_with(&[], 3, values), Some(vec![0, 501, 709]));
+    assert_eq!(index.bounded_candidates_with(&[], 2, values), None);
 }
 
 #[cfg(test)]
@@ -3120,6 +3452,38 @@ fn packed_sparse_texture_reads_use_unsigned_mip_loads() {
 
 #[cfg(test)]
 #[test]
+fn partitioned_texture_dimensions_retain_the_original_descriptor_domain() {
+    use super::Attr;
+    use crate::emit::shader::Shader;
+
+    let mut shader = Shader::new(false);
+    let entry = shader.entry;
+    let zero = shader.m.i32(0);
+    let lane = shader.op(entry, "threadIdInGroup.i32", Attr::ReadNone, shader.t.i32, 95, &[zero]);
+    let one = shader.m.i32(1);
+    let relative = shader.m.bin(entry, Bin::And, lane, one);
+    let base = shader.m.i32(60);
+    let original = shader.m.bin(entry, Bin::Add, base, relative);
+    let pending = shader.m.cmp(entry, pred::EQ, lane, zero);
+    let ignored = shader.m.i32(u32::MAX);
+    let candidate = shader.m.select(entry, pending, original, ignored);
+    let min = shader.m.i8(2);
+    let unsigned = shader.m.i8(1);
+    let selected = shader.op(entry, "waveActiveOp.i32", Attr::NoUnwind, shader.t.i32, 119, &[candidate, min, unsigned]);
+    let texture = shader.heap_handle_at(entry, selected, false, false, (9, 1033), true);
+    let dimensions = shader.m.named_struct("dx.types.Dimensions", vec![shader.t.i32; 4]);
+    shader.op(entry, "getDimensions", Attr::ReadOnly, dimensions, 72, &[texture, zero]);
+    shader.m.terminate(entry, Term::Ret);
+
+    assert!(shader.m.linked_bindless_reads(true, &RasterBounds::default()).is_none());
+    shader.m.tag(selected, Tag::PartitionedTextureIndex);
+    let reads = shader.m.linked_bindless_reads(true, &RasterBounds::default()).unwrap();
+    assert_eq!(reads[0].kind, HeapReadKind::Texture { dimension: 9 });
+    assert_eq!(reads[0].index.bounded_candidates(&[], 2), Some(vec![60, 61]));
+}
+
+#[cfg(test)]
+#[test]
 fn bindless_proof_identifies_the_raw_dword_needed_for_a_texture() {
     use super::Attr;
     use crate::emit::{bindless::RawSelectorInput, shader::Shader};
@@ -3327,9 +3691,18 @@ fn bindless_proof_accepts_only_byte_valued_or_for_narrow_texture_atomics() {
             let merged = shader.m.phi(join, shader.t.i32);
             shader.m.set_phi(merged, vec![(bits, bounded), (other, alternate)]);
             let merged = shader.m.cast(join, Cast::Bitcast, merged, float);
-            let zero = shader.m.f32(0);
-            let lower = shader.op(join, "binary.f32", Attr::ReadNone, float, 35, &[zero, merged]);
-            (join, shader.op(join, "binary.f32", Attr::ReadNone, float, 35, &[input, lower]))
+            let fp_zero = shader.m.f32(0);
+            let lower = shader.op(join, "binary.f32", Attr::ReadNone, float, 35, &[fp_zero, merged]);
+            let maximum = shader.op(join, "binary.f32", Attr::ReadNone, float, 35, &[input, lower]);
+            let a = shader.m.cast(join, Cast::Bitcast, input, shader.t.i32);
+            let b = shader.m.cast(join, Cast::Bitcast, lower, shader.t.i32);
+            let either = shader.m.bin(join, Bin::Or, a, b);
+            let magnitude = shader.m.i32(0x7fff_ffff);
+            let either = shader.m.bin(join, Bin::And, either, magnitude);
+            let both_zero = shader.m.cmp(join, pred::EQ, either, zero);
+            let bits = shader.m.bin(join, Bin::And, a, b);
+            let zero = shader.m.cast(join, Cast::Bitcast, bits, float);
+            (join, shader.m.select(join, both_zero, zero, maximum))
         } else {
             (entry, input)
         };

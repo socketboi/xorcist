@@ -20,6 +20,12 @@ mod bindless;
 #[cfg(test)]
 mod descriptor_fixture;
 #[cfg(test)]
+mod descriptor_epoch;
+#[cfg(test)]
+mod resident_bindings;
+#[cfg(test)]
+mod resident_selectors;
+#[cfg(test)]
 mod depth_fixture;
 #[cfg(test)]
 mod predication_fixture;
@@ -764,7 +770,7 @@ impl LinearRows {
     }
 }
 
-// Gen9 reference tooling SetPredication remarks: each new list starts disabled and
+// GDKX 261000 SetPredication remarks: each new list starts disabled and
 // an operation is suppressed when its value matches the selected comparison.
 // Only detile's binary CPU-owned latch and its Dispatch/copy scope have an
 // available per-Execute snapshot. Keep the hardware predicate on replay.

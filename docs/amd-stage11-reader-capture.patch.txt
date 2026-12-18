@@ -1,0 +1,210 @@
+diff --git a/crates/xorcist-gpu/src/gpudetile.rs b/crates/xorcist-gpu/src/gpudetile.rs
+index eb79ffb5..07190881 100644
+--- a/crates/xorcist-gpu/src/gpudetile.rs
++++ b/crates/xorcist-gpu/src/gpudetile.rs
+@@ -524,6 +524,18 @@ fn mapped_mip_span(layout: &Layout, mip: u32, slice: u32) -> Option<std::ops::Ra
+         .then_some(start..end)
+ }
+
++#[cfg(test)]
++pub(crate) struct PublishCapture {
++    pub linear: ID3D12Resource,
++    pub tiled: ID3D12Resource,
++    pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
++    pub bytes: u64,
++    pub span: u64,
++}
++
++#[cfg(test)]
++pub(crate) static CAPTURE: std::sync::Mutex<Option<PublishCapture>> = std::sync::Mutex::new(None);
++
+ /// Publish a modified mapped subresource to the same reserved buffer used by
+ /// mapped sampling. The texture must be in COPY_SOURCE. The recording owns
+ /// the footprint and the ledger resolves the destination at Execute.
+@@ -565,6 +577,16 @@ pub(crate) fn publish_mapped_subresource(
+     static SHADER: OnceLock<windows::core::Result<Detiler>> = OnceLock::new();
+     let shader = SHADER.get_or_init(|| make_entry(&host.device, windows::core::s!("retile")))
+         .as_ref().map_err(Clone::clone)?;
++    #[cfg(test)]
++    let capture = if std::env::var_os("XORCIST_TEXTURE_STAGES").is_some() && matches!(desc.Format.0, 30 | 39 | 40) {
++        Some(PublishCapture {
++            linear: host.read_back_buffer(bytes).ok_or_else(invalid)?,
++            tiled: host.read_back_buffer(source.bytes).ok_or_else(invalid)?,
++            footprint, bytes, span: source.bytes,
++        })
++    } else {
++        None
++    };
+     // Narrow elements load the containing DWORD, including on the last row.
+     let scratch = host.uav_buffer_now(bytes.next_multiple_of(4)).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+     let (metadata, data) = host.upload_buffer(raw.bytes).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+@@ -589,6 +611,13 @@ pub(crate) fn publish_mapped_subresource(
+         let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+         list.list.ResourceBarrier(&[crate::host::transition(&scratch, common, copy)]);
+         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
++        #[cfg(test)]
++        if let Some(capture) = &capture {
++            let from = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            list.list.ResourceBarrier(&[crate::host::transition(&scratch, copy, from)]);
++            list.list.CopyBufferRegion(&capture.linear, 0, &scratch, 0, bytes);
++            list.list.ResourceBarrier(&[crate::host::transition(&scratch, from, copy)]);
++        }
+         list.list.ResourceBarrier(&[crate::host::transition(&scratch, copy, srv)]);
+         list.list.ResourceBarrier(&[crate::alias_rt::aliasing_barrier(native)]);
+         let scope = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+@@ -596,8 +625,22 @@ pub(crate) fn publish_mapped_subresource(
+         crate::list::native_buffer_access(enhanced, native, scope, access, false);
+         record_retile(&list.list, shader, &scratch, &metadata, native.GetGPUVirtualAddress() + source.offset, range, &jobs);
+         crate::list::native_buffer_access(enhanced, native, scope, access, true);
++        #[cfg(test)]
++        if let Some(capture) = &capture {
++            let sync = D3D12_BARRIER_SYNC_COPY;
++            let access = D3D12_BARRIER_ACCESS_COPY_SOURCE;
++            crate::list::native_buffer_access(enhanced, native, sync, access, false);
++            list.list.CopyBufferRegion(&capture.tiled, 0, native, source.offset, source.bytes);
++            crate::list::native_buffer_access(enhanced, native, sync, access, true);
++            list.keep(&capture.linear);
++            list.keep(&capture.tiled);
++        }
+         list.list.ResourceBarrier(&[crate::host::transition(&scratch, srv, common)]);
+     }
++    #[cfg(test)]
++    if capture.is_some() {
++        *CAPTURE.lock().unwrap() = capture;
++    }
+     list.keep(texture);
+     list.keep(&metadata);
+     list.keep(&scratch);
+@@ -639,6 +682,15 @@ fn record_mapped(
+     Ok(())
+ }
+
++#[cfg(test)]
++pub(crate) static CAPTURE_INPUT: std::sync::Mutex<Option<(ID3D12Resource, u64)>> = std::sync::Mutex::new(None);
++
++#[cfg(test)]
++pub(crate) static CAPTURE_READER: std::sync::Mutex<Option<(ID3D12Resource, u64)>> = std::sync::Mutex::new(None);
++#[cfg(test)]
++pub(crate) static CAPTURE_JOBS: std::sync::Mutex<Vec<[u32; CONSTANTS]>> = std::sync::Mutex::new(Vec::new());
++
++
+ /// A sampled host texture's upload recorded against a guest tiled buffer.
+ /// A recording retains its scratch and immutable metadata until retirement.
+ /// The queue resolves physical pages from `source` for each execution.
+@@ -791,6 +843,37 @@ pub(crate) fn upload_mapped(
+         // SAFETY: the guest shader and following commands execute normally.
+         unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+     }
++    #[cfg(test)]
++    if matches!(desc.Format.0, 30 | 39 | 40)
++        && ((desc.Width == 256 && desc.Height == 128
++            && layout.desc.swizzle == xorcist_formats::texture::Swizzle::SW_64KB_S_X)
++            || (desc.Width == 32 && desc.Height == 32 && predicate.is_some()))
++        && std::env::var_os("XORCIST_TEXTURE_STAGES").is_some()
++    {
++        let (source_buffer, offset) = alias.as_ref().map_or((tiled, source.offset), |a| (&a.buffer, a.offset));
++        // SAFETY: the retained source buffer is live and its size and mapped span were checked.
++        let span = source.bytes.min(unsafe { source_buffer.GetDesc() }.Width.saturating_sub(offset));
++        let raw_probe = host.read_back_buffer(span).ok_or_else(windows::core::Error::empty)?;
++        let enhanced = list.list7().ok_or_else(windows::core::Error::empty)?;
++        // SAFETY: native Compute has acquired the source for this dispatch. Predication is disabled.
++        unsafe {
++            crate::list::native_buffer_access(enhanced, source_buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, false);
++            list.list.CopyBufferRegion(&raw_probe, 0, source_buffer, offset, span);
++            crate::list::native_buffer_access(enhanced, source_buffer, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE, true);
++        }
++        list.keep(&raw_probe);
++        *CAPTURE_INPUT.lock().unwrap() = Some((raw_probe, span));
++        let probe = host.read_back_buffer(bytes).ok_or_else(windows::core::Error::empty)?;
++        // SAFETY: predication is disabled. The detile output is COMMON and retained by the list.
++        unsafe {
++            list.list.ResourceBarrier(&[crate::host::transition(&linear, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++            list.list.CopyBufferRegion(&probe, 0, &linear, 0, bytes);
++            list.list.ResourceBarrier(&[crate::host::transition(&linear, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
++        }
++        list.keep(&probe);
++        *CAPTURE_READER.lock().unwrap() = Some((probe, bytes));
++        *CAPTURE_JOBS.lock().unwrap() = jobs.iter().map(|job| job.constants).collect();
++    }
+     list.keep(&metadata);
+     list.keep(&linear);
+     list.keep(texture);
+diff --git a/crates/xorcist-gpu/src/queue.rs b/crates/xorcist-gpu/src/queue.rs
+index be77e5ee..d91401b6 100644
+--- a/crates/xorcist-gpu/src/queue.rs
++++ b/crates/xorcist-gpu/src/queue.rs
+@@ -6341,6 +6341,60 @@ void main(uint3 id : SV_DispatchThreadID) {
+             if let Some(before) = untouched {
+                 assert_eq!(region.generation_at(0), Some(before), "a mip write cannot publish a different physical slice");
+             }
++            if (index == 4 || index == 5)
++                && let Some(path) = std::env::var_os("XORCIST_TEXTURE_STAGES")
++            {
++                let out = std::path::PathBuf::from(path);
++                let dump = |name: &str, data: &[u8]| -> anyhow::Result<()> {
++                    std::fs::write(out.join(format!("{index}-{name}.bin")), data)?;
++                    Ok(())
++                };
++                for (name, capture) in [("reader-linear", &gpudetile::CAPTURE_READER), ("reader-input", &gpudetile::CAPTURE_INPUT)] {
++                    let capture = capture.lock().unwrap();
++                    let Some((reader, len)) = capture.as_ref() else { continue; };
++                    // SAFETY: the consuming fence is retired and the readback buffer is live.
++                    unsafe {
++                        let mut data = std::ptr::null_mut();
++                        reader.Map(0, None, Some(&mut data))?;
++                        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), *len as usize);
++                        let result = dump(name, bytes);
++                        reader.Unmap(0, None);
++                        result?;
++                    }
++                }
++                dump("oracle", &tile_image(pixels)?)?;
++                dump("oracle-linear", pixels)?;
++                let jobs = gpudetile::CAPTURE_JOBS.lock().unwrap();
++                std::fs::write(out.join(format!("{index}-jobs.txt")), format!("{jobs:?}"))?;
++                if let Some(c) = gpudetile::CAPTURE.lock().unwrap().as_ref() {
++                for (name, resource, len) in [("before-retile", &c.linear, c.bytes), ("after-retile", &c.tiled, c.span)] {
++                    // SAFETY: the consuming fence is retired. The copy buffers are live.
++                    unsafe {
++                        let mut data = std::ptr::null_mut();
++                        resource.Map(0, None, Some(&mut data))?;
++                        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len as usize);
++                        let result = if name == "before-retile" {
++                            let pitch = c.footprint.Footprint.RowPitch as usize;
++                            let start = c.footprint.Offset as usize;
++                            let packed: Vec<u8> = bytes[start..].chunks(pitch).take(height as usize)
++                                .flat_map(|line| line[..row as usize].iter().copied()).collect();
++                            dump(name, &packed)
++                        } else {
++                            dump(name, bytes)
++                        };
++                        resource.Unmap(0, None);
++                        result?;
++                    }
++                }
++                }
++                if let Some((_, _, views)) = &section {
++                    let page = if index == 4 { 1 } else { 0 };
++                    // SAFETY: fixture owns both committed CPU aliases and has waited for retirement.
++                    let cpu = unsafe { std::slice::from_raw_parts(
++                        views[1].Value.cast::<u8>().add(page * image_span as usize), image_span as usize) };
++                    dump("cpu-publication", cpu)?;
++                }
++            }
+             let mut projected = Vec::new();
+             let pixels = if let Some(alias) = &alias_layout {
+                 projected.resize(bytes as usize, 0);
+@@ -6372,6 +6426,13 @@ void main(uint3 id : SV_DispatchThreadID) {
+                 } else {
+                     actual == pixels.as_slice()
+                 };
++                if (index == 4 || index == 5)
++                    && let Some(path) = std::env::var_os("XORCIST_TEXTURE_STAGES")
++                {
++                    let out = std::path::PathBuf::from(path);
++                    std::fs::write(out.join(format!("{index}-sample.bin")), actual)?;
++                    std::fs::write(out.join(format!("{index}-projected.bin")), pixels)?;
++                }
+                 let actual_head: [u8; 8] = actual[..8].try_into().unwrap();
+                 let depth_difference = depth_draw.then(|| {
+                     actual.chunks_exact(4).zip(pixels.chunks_exact(4)).enumerate().find(|(_, (a, b))| a != b)

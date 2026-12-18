@@ -12,6 +12,16 @@ use super::{
 /// and will drain `line.landed` and call [`bury`] on every landing poke.
 pub(super) static LATE_HELPER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Everything before the first unfinished flight can land. A write or
+/// signal inherits the fence of its preceding flight in this prefix.
+pub(super) fn landable(mut fences: impl ExactSizeIterator<Item = Option<u64>>, completed: u64) -> usize {
+    if completed == u64::MAX {
+        return 0;
+    }
+    let len = fences.len();
+    fences.position(|f| f.is_some_and(|f| f > completed)).unwrap_or(len)
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a

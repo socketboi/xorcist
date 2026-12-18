@@ -440,8 +440,20 @@ pub struct UsedResource {
 /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
 /// ([`fspx_program`]); empty for the PC layout.
 pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    native_programs_with(part, |program, _| program)
+}
+
+pub(crate) fn native_programs_with_texture_views(part: &[u8]) -> Result<Vec<(NativeProgram, Vec<(usize, u32)>)>, ShaderError> {
+    native_programs_with(part, |program, metadata| {
+        let views = metadata.and_then(|(payload, used_end)| texture_view_loads(payload, used_end, &program.code))
+            .unwrap_or_default();
+        (program, views)
+    })
+}
+
+fn native_programs_with<T>(part: &[u8], mut take: impl FnMut(NativeProgram, Option<(&[u8], usize)>) -> T) -> Result<Vec<T>, ShaderError> {
     if part.starts_with(b"FSPX") {
-        return Ok(vec![fspx_program(part)?]);
+        return Ok(vec![take(fspx_program(part)?, None)]);
     }
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
@@ -461,9 +473,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
         if kind == KIND_NATIVE {
-            out.extend(programs(&unpack(blob)?)?);
+            programs(&unpack(blob)?, &mut out, &mut take)?;
         } else {
-            out.extend(programs(blob)?);
+            programs(blob, &mut out, &mut take)?;
         }
     }
     Ok(out)
@@ -775,7 +787,7 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+fn programs<T>(fssm: &[u8], out: &mut Vec<T>, take: &mut impl FnMut(NativeProgram, Option<(&[u8], usize)>) -> T) -> Result<(), ShaderError> {
     if fssm.get(0..4) != Some(b"FSSM") {
         return Err(Malformed("native blob lacks FSSM magic"));
     }
@@ -789,7 +801,6 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if u64_at(payload, 0)? != GRAPHICS_SLOT_COUNT {
         return Err(Malformed("unexpected FSSM slot count"));
     }
-    let mut out = Vec::new();
     for (stage, at) in SLOTS {
         let start = u64_at(payload, at)?;
         if start == ABSENT {
@@ -824,7 +835,8 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 slot: e[17],
             })
             .collect();
-        let used = table(RECORD_USED, RECORD_COUNTS + 4)?
+        let used_table = table(RECORD_USED, RECORD_COUNTS + 4)?;
+        let used = used_table
             .as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
             .iter()
@@ -861,7 +873,9 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
         };
-        out.push(NativeProgram {
+        let used_end = u64_at(record, RECORD_USED).ok().and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| offset.checked_add(used_table.len()));
+        out.push(take(NativeProgram {
             stage,
             wave64: u32_at(record, RECORD_FLAGS)? & FLAG_WAVE32 == 0,
             vgprs,
@@ -869,9 +883,36 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             used,
             io,
             code: code.to_vec(),
-        });
+        }, used_end.map(|end| (payload, end))));
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Optional Gen9 FSSM descriptor-load records. The header after the used
+/// table contains the entry name length, the name and an absent qword. The
+/// following tag-7 table uses 16-byte rows. An unrecognised trailer leaves
+/// the existing instruction and PSV-based type recovery available.
+fn texture_view_loads(payload: &[u8], used_end: usize, code: &[u8]) -> Option<Vec<(usize, u32)>> {
+    let tail = payload.get(used_end..)?;
+    let name_len = u16::from_le_bytes(tail.get(18..20)?.try_into().ok()?) as usize;
+    let entry = tail.get(20 + name_len..)?;
+    if u64_at(entry, 0).ok()? != ABSENT || u32_at(entry, 20).ok()? != 7 {
+        return None;
+    }
+    let table_start = u64_at(entry, 8).ok()?;
+    let len = u32_at(entry, 16).ok()?;
+    if !len.is_multiple_of(16) || table_start != (used_end + 44 + name_len) as u64 {
+        return None;
+    }
+    let mut entries: Vec<_> = bytes(payload, table_start, u64::from(len))?.as_chunks::<16>().0.iter().map(|row| {
+        (le32(row, 0) as usize, u16::from_le_bytes([row[4], row[5]]), u16::from_le_bytes([row[6], row[7]]))
+    }).collect();
+    entries.sort_unstable_by_key(|&(offset, _, _)| offset);
+    Some(entries.chunk_by(|a, b| a.0 == b.0).filter_map(|rows| {
+        let (offset, role, kind) = rows[0];
+        (role == 2 && (1..=9).contains(&kind) && offset < code.len() && offset.is_multiple_of(4)
+            && rows.iter().all(|row| *row == rows[0])).then_some((offset, u32::from(kind)))
+    }).collect())
 }
 
 /// The entries of `size` bytes from `at`, with their count at `count_at`.
@@ -1917,5 +1958,26 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    #[test]
+    fn optional_texture_view_loads_require_a_valid_entry_and_unambiguous_type() {
+        // Empty entry name, then the absent qword and the tag-7 table.
+        let mut payload = vec![0u8; 92];
+        payload[20..28].copy_from_slice(&ABSENT.to_le_bytes());
+        payload[28..36].copy_from_slice(&44u64.to_le_bytes());
+        payload[36..40].copy_from_slice(&48u32.to_le_bytes());
+        payload[40..44].copy_from_slice(&7u32.to_le_bytes());
+        payload[44..52].copy_from_slice(&[4, 0, 0, 0, 2, 0, 8, 0]);
+        payload[60..68].copy_from_slice(&[8, 0, 0, 0, 2, 0, 3, 0]);
+        payload[76..84].copy_from_slice(&[12, 0, 0, 0, 2, 0, 9, 0]);
+        let code = [0; 16];
+        assert_eq!(texture_view_loads(&payload, 0, &code), Some(vec![(4, 8), (8, 3), (12, 9)]));
+        payload[60] = 4;
+        assert_eq!(texture_view_loads(&payload, 0, &code), Some(vec![(12, 9)]));
+        payload[76] = 16;
+        assert_eq!(texture_view_loads(&payload, 0, &code), Some(Vec::new()));
+        payload[28] = 40;
+        assert_eq!(texture_view_loads(&payload, 0, &code), None);
     }
 }

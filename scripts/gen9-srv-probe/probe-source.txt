@@ -1,0 +1,427 @@
+#define NOMINMAX
+#include <windows.h>
+#include <d3d12_xs.h>
+#include <wrl/client.h>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <fstream>
+#include <iterator>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+enum class Shape { cube, flat, bc7, null_cube, null_flat, zero_va };
+struct Case {
+    const char* name;
+    Shape shape;
+    bool cube_instruction;
+    bool raw_backed = false;
+    bool extra_mips = false;
+    bool attenuation = false;
+};
+
+static constexpr Case cases[] = {
+    {"cube", Shape::cube, true},
+    {"2d", Shape::flat, false},
+    {"bc7-2d", Shape::bc7, false},
+    {"bc7-raw-2d", Shape::bc7, false, true},
+    {"cube-null", Shape::null_cube, true},
+    {"2d-null", Shape::null_flat, false},
+    {"cube-with-2d", Shape::flat, true},
+    {"cube-with-bc7", Shape::bc7, true},
+    {"cube-with-raw-bc7", Shape::bc7, true, true},
+    {"cube-attenuation", Shape::cube, true, false, false, true},
+    {"bc7-attenuation-2d", Shape::bc7, false, true, false, true},
+    {"cube-with-raw-bc7-attenuation", Shape::bc7, true, true, false, true},
+    {"zero-va", Shape::zero_va, false},
+    {"zero-va-15", Shape::zero_va, false, false, true},
+};
+static constexpr UINT samples = 24;
+static constexpr UINT packet_bytes = samples * 16;
+static constexpr UINT seed = 0x6a62706d;
+static constexpr UINT untouched = 0x7fc01234;
+
+static void check(const char* operation, HRESULT hr) {
+    if (SUCCEEDED(hr)) return;
+    std::printf("%s failed, HRESULT=%08lx\n", operation, static_cast<unsigned long>(hr));
+    std::exit(2);
+}
+
+static std::vector<char> read(const char* filename) {
+    std::ifstream input(filename, std::ios::binary);
+    std::vector<char> bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (bytes.empty()) {
+        std::printf("Could not read %s\n", filename);
+        std::exit(2);
+    }
+    return bytes;
+}
+
+static ComPtr<ID3D12Resource> resource(ID3D12Device11* device, D3D12_HEAP_TYPE type,
+    const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = type;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    ComPtr<ID3D12Resource> result;
+    check("CreateCommittedResource", device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+        &desc, state, nullptr, IID_GRAPHICS_PPV_ARGS(result.GetAddressOf())));
+    return result;
+}
+
+static D3D12_RESOURCE_DESC buffer(UINT64 size, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = flags;
+    return desc;
+}
+
+static void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* target,
+    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = {target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    list->ResourceBarrier(1, &barrier);
+}
+
+using Color = std::array<std::uint8_t, 4>;
+
+static Color texel(bool bc7, UINT face, UINT mip, UINT x, UINT y) {
+    if (bc7) return {static_cast<std::uint8_t>(32 + 16 * (x / 4)),
+        static_cast<std::uint8_t>(48 + 16 * (y / 4)), 160, 254};
+    return {static_cast<std::uint8_t>(16 + 32 * face + 5 * mip),
+        static_cast<std::uint8_t>(16 + 40 * x), static_cast<std::uint8_t>(16 + 40 * y), 255};
+}
+
+static float filtered_channel(bool bc7, UINT face, UINT lane, UINT component) {
+    const float u = lane < 12 ? 0.375f : 0.625f;
+    const float v = lane < 12 ? 0.625f : 0.375f;
+    const UINT last_mip = bc7 ? 0 : 1;
+    const float lod = bc7 ? 0.0f : 0.25f + 0.5f * static_cast<float>((lane / 6) & 1);
+    float result = 0.0f;
+    for (UINT mip = 0; mip <= last_mip; ++mip) {
+        const float extent = static_cast<float>((bc7 ? 32u : 4u) >> mip);
+        const float x = u * extent - 0.5f;
+        const float y = v * extent - 0.5f;
+        const UINT ix = static_cast<UINT>(x);
+        const UINT iy = static_cast<UINT>(y);
+        const float weight_x = x - static_cast<float>(ix);
+        const float weight_y = y - static_cast<float>(iy);
+        const float lo = std::lerp(float(texel(bc7, face, mip, ix, iy)[component]),
+            float(texel(bc7, face, mip, ix + 1, iy)[component]), weight_x);
+        const float hi = std::lerp(float(texel(bc7, face, mip, ix, iy + 1)[component]),
+            float(texel(bc7, face, mip, ix + 1, iy + 1)[component]), weight_x);
+        result += std::lerp(lo, hi, weight_y) * (mip == 0 ? 1 - lod : lod);
+    }
+    return result / 255.0f;
+}
+
+static void write_bc7_block(std::uint8_t* block, Color color) {
+    // BC7 mode 6 with identical 7-bit endpoints, two zero p-bits, and
+    // zero interpolation indices. Each block contains one even RGBA value.
+    std::memset(block, 0, 16);
+    block[0] = 1u << 6;
+    UINT bit = 7;
+    for (auto channel : color) {
+        for (UINT endpoint = 0; endpoint < 2; ++endpoint) {
+            for (UINT b = 0; b < 7; ++b, ++bit) {
+                block[bit / 8] |= static_cast<std::uint8_t>(((channel >> (b + 1)) & 1u) << (bit % 8));
+            }
+        }
+    }
+}
+
+static ComPtr<ID3D12Resource> upload_texture(ID3D12Device11* device, ID3D12GraphicsCommandList* list,
+    ID3D12Resource* texture, const D3D12_RESOURCE_DESC& desc, bool bc7) {
+    const UINT subresources = desc.MipLevels * desc.DepthOrArraySize;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(subresources);
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, subresources, 0, footprints.data(), nullptr, nullptr, &bytes);
+    if (bytes == 0 || bytes > 1048576) {
+        std::printf("Unexpected texture upload size %llu\n", bytes);
+        std::exit(2);
+    }
+    auto upload = resource(device, D3D12_HEAP_TYPE_UPLOAD, buffer(bytes), D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* memory = nullptr;
+    const D3D12_RANGE no_read{0, 0};
+    check("Map texture upload", upload->Map(0, &no_read, &memory));
+    std::memset(memory, 0, static_cast<size_t>(bytes));
+    for (UINT sub = 0; sub < subresources; ++sub) {
+        const UINT mip = sub % desc.MipLevels;
+        const UINT face = sub / desc.MipLevels;
+        const UINT extent = static_cast<UINT>(desc.Width) >> mip;
+        const UINT step = bc7 ? 4u : 1u;
+        const UINT element = bc7 ? 16u : 4u;
+        const auto& footprint = footprints[sub];
+        for (UINT y = 0; y < extent; y += step) {
+            auto row = static_cast<std::uint8_t*>(memory) + footprint.Offset
+                + y / step * footprint.Footprint.RowPitch;
+            for (UINT x = 0; x < extent; x += step) {
+                auto value = texel(bc7, face, mip, x, y);
+                auto destination = row + x / step * element;
+                if (bc7) write_bc7_block(destination, value);
+                else std::memcpy(destination, value.data(), value.size());
+            }
+        }
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = upload.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint = footprint;
+        to.pResource = texture;
+        to.SubresourceIndex = sub;
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    upload->Unmap(0, nullptr);
+    transition(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    return upload;
+}
+
+static bool compare(const Case& test, UINT lane, const std::uint32_t* rgba) {
+    for (UINT component = 0; component < 4; ++component) {
+        if (rgba[component] == untouched) return false;
+    }
+    if (test.shape == Shape::zero_va
+        || (test.cube_instruction && (test.shape == Shape::flat || test.shape == Shape::bc7))) return true;
+    const bool bc7 = test.shape == Shape::bc7;
+    const UINT mip = bc7 ? 0 : (lane / 6) & 1;
+    const UINT extent = (bc7 ? 32u : 4u) >> mip;
+    const UINT face = test.shape == Shape::cube ? lane % 6 : 0;
+    const UINT x = (lane < 12 ? 22u : 72u) * extent / 100u;
+    const UINT y = (lane < 12 ? 72u : 22u) * extent / 100u;
+    const Color expected = test.shape == Shape::null_flat || test.shape == Shape::null_cube
+        ? Color{} : texel(bc7, face, mip, x, y);
+    for (UINT component = 0; component < 4; ++component) {
+        float actual;
+        std::memcpy(&actual, rgba + component, 4);
+        const float value = test.attenuation ? filtered_channel(bc7, face, lane, component) : expected[component] / 255.0f;
+        if (!(std::abs(actual - value) <= 0.000002f)) return false;
+    }
+    return true;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    // Keep the last API and descriptor words in the log even if the device
+    // faults or a raw descriptor fails validation.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if PROBE_DEVPC
+    if (argc != 3) {
+        std::puts("Usage: probe-devpc.exe case absolute-Gen9-DevPC-directory");
+        return 2;
+    }
+    wchar_t path[MAX_PATH]{};
+    if (swprintf_s(path, L"%ls\\d3d12_xs.dll", argv[2]) < 0
+        || !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) || !AddDllDirectory(argv[2])) return 2;
+    const auto dll = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!dll) {
+        std::printf("LoadLibraryExW error %lu\n", GetLastError());
+        return 2;
+    }
+    const auto create = reinterpret_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(GetProcAddress(dll, "D3D12XboxCreateDevice"));
+    if (!create) return 2;
+#else
+    if (argc != 2) {
+        std::puts("Usage: probe.exe case");
+        return 2;
+    }
+    const auto create = D3D12XboxCreateDevice;
+#endif
+    const Case* test = nullptr;
+    for (const auto& candidate : cases) {
+        wchar_t name[32]{};
+        if (MultiByteToWideChar(CP_UTF8, 0, candidate.name, -1, name, 32) && std::wcscmp(argv[1], name) == 0) {
+            test = &candidate;
+            break;
+        }
+    }
+    if (!test) return 2;
+    std::printf("case=%s instruction=%s DevPC=%d\n", test->name, test->cube_instruction ? "Cube" : "2D", PROBE_DEVPC);
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12_SDK_VERSION;
+    params.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+    params.GraphicsScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+    params.ComputeScratchMemorySizeBytes = D3D12XBOX_DEFAULT_SIZE_BYTES;
+#if PROBE_DEVPC
+    // The local DevPC packet backend cannot create the DXR device.
+    params.DisableDXR = TRUE;
+#endif
+    ComPtr<ID3D12Device11> device;
+    check("D3D12XboxCreateDevice", create(nullptr, &params, IID_GRAPHICS_PPV_ARGS(device.GetAddressOf())));
+    D3D12XBOX_GPU_HARDWARE_CONFIGURATION hardware{};
+    device->GetGpuHardwareConfigurationX(&hardware);
+    std::printf("hardware=%u gpu-frequency=%llu\n", static_cast<UINT>(hardware.HardwareVersion), hardware.GpuFrequency);
+
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 8;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    check("CreateDescriptorHeap", device->CreateDescriptorHeap(&heap_desc, IID_GRAPHICS_PPV_ARGS(heap.GetAddressOf())));
+    const UINT stride = device->GetDescriptorHandleIncrementSize(heap_desc.Type);
+    if (stride != 32) return 2;
+    constexpr UINT slot = 4;
+    auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += slot * stride;
+
+    const bool bc7 = test->shape == Shape::bc7 || test->shape == Shape::zero_va;
+    const bool cube_view = test->shape == Shape::cube || test->shape == Shape::null_cube;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = desc.Height = test->shape == Shape::zero_va ? 256u : bc7 ? 32u : 4u;
+    desc.DepthOrArraySize = cube_view ? 6 : 1;
+    desc.MipLevels = test->shape == Shape::zero_va ? 7 : bc7 ? 1 : 2;
+    desc.Format = bc7 ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    if (bc7) desc.Layout = D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_4KB_S;
+    ComPtr<ID3D12Resource> texture;
+    ComPtr<ID3D12Resource> canary;
+    std::array<std::uint32_t, 8> original{};
+    const auto* words = reinterpret_cast<const std::uint32_t*>(handle.ptr);
+    if (test->shape != Shape::zero_va) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = desc.Format;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.ViewDimension = cube_view ? D3D12_SRV_DIMENSION_TEXTURECUBE : D3D12_SRV_DIMENSION_TEXTURE2D;
+        if (cube_view) view.TextureCube.MipLevels = desc.MipLevels;
+        else view.Texture2D.MipLevels = desc.MipLevels;
+        if (test->shape != Shape::null_cube && test->shape != Shape::null_flat) {
+            texture = resource(device.Get(), D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+        device->CreateShaderResourceView(texture.Get(), &view, handle);
+    } else {
+        // A rejected void call might leave its output slot untouched.
+        // Seed it with a supported, visibly different descriptor.
+        canary = resource(device.Get(), D3D12_HEAP_TYPE_DEFAULT, buffer(256), D3D12_RESOURCE_STATE_COMMON);
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_R32_UINT;
+        view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Buffer.NumElements = 64;
+        device->CreateShaderResourceView(canary.Get(), &view, handle);
+    }
+    if (test->shape == Shape::zero_va || test->raw_backed) {
+        std::memcpy(original.data(), words, sizeof(original));
+        D3D12XBOX_SHADER_RESOURCE_VIEW_DESC raw{};
+        raw.Format = desc.Format;
+        raw.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        raw.Texture2D.MipLevels = test->extra_mips ? 15 : desc.MipLevels;
+        if (test->raw_backed) {
+            // GetGPUVirtualAddress only applies to buffers. The supplied
+            // BC7 object SRV already identifies its base in T#[39:0].
+            raw.ResourceLocation = ((UINT64{words[1] & 255} << 32) | words[0]) << 8;
+            if (raw.ResourceLocation == 0) return 3;
+        }
+        std::printf("Creating raw Texture2D descriptor with VA %llx\n", raw.ResourceLocation);
+        device->CreatePlacedRawShaderResourceViewX(&desc, &raw, handle);
+    }
+    const UINT type = words[3] >> 28;
+    std::printf("T# type=%u", type);
+    for (UINT i = 0; i < 8; ++i) std::printf(" %08x", words[i]);
+    std::puts("");
+    if (test->shape == Shape::zero_va) {
+        if (std::memcmp(original.data(), words, sizeof(original)) == 0) {
+            std::puts("Raw creation left the descriptor unchanged");
+            return 3;
+        }
+        if (words[0] != 0 || (words[1] & 255) != 0 || (type != 13 && type != 0)) return 3;
+    }
+    if (test->shape == Shape::cube && type != 11) return 3;
+    if ((test->shape == Shape::flat || test->shape == Shape::bc7) && (type != 9 && type != 13)) return 3;
+    if (test->shape == Shape::null_cube || test->shape == Shape::null_flat) {
+        for (UINT i = 0; i < 8; ++i) if (words[i] != 0) return 3;
+    }
+
+    const auto code = read(test->attenuation
+        ? (test->cube_instruction ? "cube-attenuation.cso" : "2d-attenuation.cso")
+        : (test->cube_instruction ? "cube.cso" : "2d.cso"));
+    const auto sig = read(test->attenuation ? "attenuation.root" : "probe.root");
+    ComPtr<ID3D12RootSignature> root;
+    check("CreateRootSignature", device->CreateRootSignature(0, sig.data(), sig.size(), IID_GRAPHICS_PPV_ARGS(root.GetAddressOf())));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
+    pipeline.pRootSignature = root.Get();
+    pipeline.CS = {code.data(), code.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    check("CreateComputePipelineState", device->CreateComputePipelineState(&pipeline, IID_GRAPHICS_PPV_ARGS(pso.GetAddressOf())));
+#if PROBE_DEVPC
+    std::puts("DevPC descriptor and pipeline created. No GPU submission.");
+    return 0;
+#else
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    check("CreateCommandQueue", device->CreateCommandQueue(&queue_desc, IID_GRAPHICS_PPV_ARGS(queue.GetAddressOf())));
+    ComPtr<ID3D12CommandAllocator> allocator;
+    check("CreateCommandAllocator", device->CreateCommandAllocator(queue_desc.Type, IID_GRAPHICS_PPV_ARGS(allocator.GetAddressOf())));
+    ComPtr<ID3D12GraphicsCommandList> list;
+    check("CreateCommandList", device->CreateCommandList(0, queue_desc.Type, allocator.Get(), pso.Get(), IID_GRAPHICS_PPV_ARGS(list.GetAddressOf())));
+    auto output = resource(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
+        buffer(packet_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON);
+    auto back = resource(device.Get(), D3D12_HEAP_TYPE_READBACK,
+        buffer(packet_bytes + 4), D3D12_RESOURCE_STATE_COPY_DEST);
+    auto upload = resource(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        buffer(packet_bytes + 4), D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* memory = nullptr;
+    const D3D12_RANGE no_read{0, 0};
+    check("Map control upload", upload->Map(0, &no_read, &memory));
+    auto values = static_cast<std::uint32_t*>(memory);
+    for (UINT i = 0; i < samples * 4; ++i) values[i] = untouched;
+    values[samples * 4] = seed;
+    upload->Unmap(0, nullptr);
+    ComPtr<ID3D12Resource> texture_upload;
+    if (texture) texture_upload = upload_texture(device.Get(), list.Get(), texture.Get(), desc, bc7);
+    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(output.Get(), 0, upload.Get(), 0, packet_bytes);
+    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[] = {heap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetComputeRootSignature(root.Get());
+    list->SetComputeRoot32BitConstant(0, slot, 0);
+    list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+    list->Dispatch(1, 1, 1);
+    transition(list.Get(), output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(back.Get(), 0, output.Get(), 0, packet_bytes);
+    list->CopyBufferRegion(back.Get(), packet_bytes, upload.Get(), packet_bytes, 4);
+    check("Close", list->Close());
+    ComPtr<ID3D12Fence> fence;
+    check("CreateFence", device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_GRAPHICS_PPV_ARGS(fence.GetAddressOf())));
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return 2;
+    check("SetEventOnCompletion", fence->SetEventOnCompletion(1, event));
+    ID3D12CommandList* lists[] = {list.Get()};
+    std::puts("Submitting one Direct list");
+    queue->ExecuteCommandLists2X(1, lists, 0, static_cast<D3D12XBOX_EXECUTE_COMMAND_LIST_FLAGS>(0));
+    const auto signal = queue->Signal2X(fence.Get(), 1, nullptr, nullptr);
+    if (FAILED(signal)) {
+        std::printf("removed=%08lx\n", static_cast<unsigned long>(device->GetDeviceRemovedReason()));
+        check("Signal2X", signal);
+    }
+    const DWORD waited = WaitForSingleObject(event, 8000);
+    CloseHandle(event);
+    const auto value = fence->GetCompletedValue();
+    const auto removed = device->GetDeviceRemovedReason();
+    std::printf("wait=%lu completed=%llu removed=%08lx\n", waited, value, static_cast<unsigned long>(removed));
+    if (waited != WAIT_OBJECT_0 || value != 1 || FAILED(removed)) return 4;
+    const D3D12_RANGE range{0, packet_bytes + 4};
+    check("Map results", back->Map(0, &range, &memory));
+    const auto* rgba = static_cast<const std::uint32_t*>(memory);
+    std::printf("copy-control=%08x expected=%08x\n", rgba[samples * 4], seed);
+    bool valid = rgba[samples * 4] == seed;
+    for (UINT i = 0; i < samples; ++i) {
+        const auto* value_at = rgba + i * 4;
+        const UINT level = (i / 6) & 1;
+        const double lod = test->attenuation ? 0.25 + 0.5 * level : level;
+        std::printf("sample %02u face=%u lod=%.2f uv=%u rgba=%08x %08x %08x %08x\n",
+            i, i % 6, lod, i / 12, value_at[0], value_at[1], value_at[2], value_at[3]);
+        valid &= compare(*test, i, value_at);
+    }
+    back->Unmap(0, &no_read);
+    return valid ? 0 : 5;
+#endif
+}

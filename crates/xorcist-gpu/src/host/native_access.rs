@@ -1,11 +1,50 @@
 //! Native resource accesses retained by a closed recording and resolved at issue.
 
-use super::{DirectQueueSource, FINISHED, HostList, Step};
+use super::{CheckedDirect, DirectQueueSource, DirectRetirement, FINISHED, Host, HostList, Step};
 use crate::{descriptor, gpu_va, hwrt, resource};
 use crate::memory_content::HtileWrite;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
+
+fn opaque_cpu_effects(deferred: &super::Deferred) -> bool {
+    !deferred.writes.is_empty() || !deferred.backs.is_empty()
+        || !deferred.back_wanted.is_empty() || deferred.copies.iter().any(|step| {
+            matches!(step, Step::Copy(..) | Step::Run(_) | Step::Placed(_))
+        })
+}
+
+impl Host {
+    pub(crate) fn issue_checked_direct_and_snapshot(
+        &self, lists: Vec<HostList>, guest: Option<usize>, snapshot_tail: Option<crate::list::Detached>,
+    ) -> DirectRetirement {
+        if lists.is_empty() { return DirectRetirement::Ready(lists); }
+        let source = guest.map_or(DirectQueueSource::Internal, DirectQueueSource::GuestDirect);
+        let mut runs: Vec<_> = lists.iter().collect();
+        let boundary = [runs.len()];
+        let parts = if let Some(snapshot) = &snapshot_tail {
+            // Preserve the D3D12 execution boundary, including resource decay.
+            runs.push(snapshot.host());
+            boundary.as_slice()
+        } else { &[] };
+        #[cfg(feature = "diagnostics")]
+        let serial = crate::bindless_snapshot::profile_mode() == Some(true);
+        #[cfg(not(feature = "diagnostics"))]
+        let serial = false;
+        if serial || !super::relay() {
+            let _ = self.submit(&runs, parts, false, false, source);
+            return DirectRetirement::Ready(lists);
+        }
+        super::late_threads();
+        let (submitted, sent) = self.submit(&runs, parts, true, false, source)
+            .expect("checked Direct always takes a flight on the relay");
+        let number = sent.number;
+        let (completed, ready) = std::sync::mpsc::channel();
+        self.queue_owned_flight(submitted, sent, Some(CheckedDirect { lists, completed }), snapshot_tail);
+        DirectRetirement::Waiting { number, lists: ready }
+    }
+}
 
 impl super::Batch {
     /// Brings `[from, to)` of a copy up to date, timed.
@@ -63,19 +102,58 @@ struct SparseRoot {
     proof: usize,
 }
 
-pub(super) struct PhysicalDepthProducer {
-    texture: Arc<resource::HostTexture>,
-    metadata: gpu_va::GpuRead,
-    planes: [Option<PhysicalDepthPlane>; 2],
+#[cfg(test)]
+#[test]
+fn stencil_root_index_preserves_distinct_backings_of_the_same_range() {
+    let root = |address, physical| SectionRootRead {
+        address, bytes: 4, physical, legacy_attachment: None, ledger_private: false,
+        ordinary_aliases: Vec::new(), deferred_copy: false,
+        #[cfg(feature = "diagnostics")]
+        origin: std::panic::Location::caller(),
+    };
+    let mut plan = NativeAccessPlan::default();
+    for word in 0..4096 {
+        plan.retain_stencil_root(root(word * 16, Some(Vec::new())));
+    }
+    let address = 53 * 16;
+    let changed = plan.retain_stencil_root(root(address, None));
+    assert_eq!(plan.find_stencil_root(address, 4, |entry| entry.physical.as_ref().is_some_and(Vec::is_empty)), Some(53));
+    assert_eq!(plan.find_stencil_root(address, 4, |entry| entry.physical.is_none()), Some(changed));
+    assert_eq!(plan.find_stencil_root(address + 4, 4, |_| true), None);
+    plan.end_sparse_preparation();
+    assert_eq!(plan.stencil_roots.len(), 4097);
+    assert!(plan.stencil_root_index.is_empty());
 }
 
-struct PhysicalDepthPlane {
+/// A producer always establishes ordered logical samples on a particular
+/// native texture. Only a physical producer also establishes the HTile
+/// encoding that attachment operations may consume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HtileEvidence { Unverified, Verified }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DepthAccess { NativeSrv, PhysicalAttachment }
+
+impl HtileEvidence {
+    fn supports(self, access: DepthAccess) -> bool {
+        access == DepthAccess::NativeSrv || self == Self::Verified
+    }
+}
+
+pub(super) struct DepthProducer {
+    texture: Arc<resource::HostTexture>,
+    metadata: gpu_va::GpuRead,
+    planes: [Option<DepthPlaneProducer>; 2],
+}
+
+struct DepthPlaneProducer {
     source: gpu_va::GpuRead,
+    htile: HtileEvidence,
     writes_end: usize,
     steps_end: usize,
 }
 
-struct PhysicalDepthRead {
+struct DepthPlaneRead {
     texture: Arc<resource::HostTexture>,
     metadata: gpu_va::GpuRead,
     source: gpu_va::GpuRead,
@@ -97,10 +175,10 @@ fn depth_plane_has_deferred_write(metadata: &gpu_va::GpuRead, plane: &gpu_va::Gp
     steps.iter().any(|step| match step {
         // A native write's exact HTile mask is accounted for in the
         // native write list. The Shadow step only arranges its handback.
-        Step::GpuWrite(_, at, len, false) | Step::Copy(at, _, len) | Step::ExactCopy(at, _, len) => overlap(*at, *len),
+        Step::GpuWrite(_, at, len, false) | Step::Copy(at, _, len) | Step::ExactCopy(at, _, len, _) => overlap(*at, *len),
         Step::Placed(copy) => overlap(copy.dst, copy.len),
         Step::Run(_) => true,
-        Step::Host(_, _, shadows) => metadata.target.private_shadow().is_some_and(|shadow| {
+        Step::Host(_, _, shadows, _) => metadata.target.private_shadow().is_some_and(|shadow| {
             shadows.contains(&(Arc::as_ptr(shadow) as usize))
         }),
         _ => false,
@@ -177,7 +255,9 @@ fn sparse_section_proof_rechecks_physical_aliases_when_the_attachment_changes() 
     });
     let deferred = list.deferred();
     assert_eq!(deferred.recording_native.stencil_roots.len(), 1);
-    assert!(deferred.recording_native.stencil_roots[0].validate());
+    let proof = &deferred.recording_native.stencil_roots[0];
+    assert_eq!(proof.ordinary_aliases.len(), 1);
+    assert!(proof.validate());
     let runs = crate::inplace::shader_section_runs(alias as usize, (4 * tile) as usize).context("fixture mapping")?;
     let [(base, identity, offset, _)] = runs.as_slice() else { anyhow::bail!("fixture needs one contiguous run") };
     let first = (*base, *identity, *offset, tile as usize);
@@ -186,6 +266,39 @@ fn sparse_section_proof_rechecks_physical_aliases_when_the_attachment_changes() 
     let replaced = (last.0, last.1, *offset + 2 * tile, last.3);
     assert!(!preserves_section_runs(&[first, replaced], &runs));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires native D3D12 ordinary XMem"]
+fn deferred_section_read_rechecks_a_mapping_that_is_in_flight_at_recording() -> anyhow::Result<()> {
+    use anyhow::Context;
+    let tile = crate::pagebuf::TILE;
+    let section = gpu_va::OrdinarySectionFixture::new(5);
+    let target = gpu_va::section_texture(section.address(tile as usize), 2 * tile).context("mapped attachment")?;
+    let list = super::host().context("native Direct host")?.new_list()?;
+    let attachment = gpu_va::GpuRead { target, offset: 0, bytes: 2 * tile };
+    section.with_scattered_alias(|address| {
+        let runs = crate::inplace::shader_section_runs(address as usize, (3 * tile) as usize).context("fixture mapping")?;
+        let [_, (offset, _, physical, bytes)] = runs.as_slice() else { anyhow::bail!("fixture needs two section runs") };
+        let at = address as usize + offset;
+        {
+            let _changing = crate::watch::title_memory_remapping_of(&[(at, *bytes)]);
+            crate::inplace::views_gone(at, *bytes);
+            list.mapped_draw_bindings(Some(attachment), Vec::new(), || {
+                list.check_stencil_section_range(address, 3 * tile, None, 1, true);
+                true
+            });
+            section.publish_view(at, *bytes, *physical);
+        }
+        let deferred = list.deferred();
+        let [proof] = deferred.recording_native.stencil_roots.as_slice() else { anyhow::bail!("missing deferred proof") };
+        assert!(proof.physical.is_none());
+        assert!(proof.deferred_copy);
+        assert_eq!(proof.ordinary_aliases.len(), 1);
+        assert!(proof.validate());
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -227,21 +340,38 @@ fn byte_uav_proof_checks_current_draw_and_retains_earlier_reads() -> anyhow::Res
     Ok(())
 }
 
-struct PhysicalDepthRequest {
-    read: PhysicalDepthRead,
+struct DepthRequest {
+    read: DepthPlaneRead,
     writes_before: usize,
     steps_before: usize,
-    logical_srv: bool,
+    access: DepthAccess,
+}
+
+impl DepthRequest {
+    fn matches(&self, read: &DepthPlaneRead) -> bool {
+        Arc::ptr_eq(&self.read.texture, &read.texture) && self.read.stencil == read.stencil
+            && self.read.metadata.same_range(&read.metadata) && self.read.source.same_range(&read.source)
+    }
+
+    fn completed_producer(
+        &self, authority: &DepthAuthority, source: DirectQueueSource, queue: &ID3D12CommandQueue, finished: u64,
+    ) -> bool {
+        authority.submission <= finished && earlier_depth_producer(source, authority.queue_source, self.access)
+            && authority.htile.supports(self.access) && authority.live().is_some_and(|read| {
+                self.matches(&read) && gpu_va::texture_ordered_on(&read.texture, queue)
+            })
+    }
 }
 
 #[derive(Default)]
-pub(super) struct DirectDepthAuthorities(Vec<PhysicalDepthAuthority>);
+pub(super) struct DirectDepthAuthorities(Vec<DepthAuthority>);
 
-struct PhysicalDepthAuthority {
+struct DepthAuthority {
     texture: Weak<resource::HostTexture>,
     metadata: WeakDepthRange,
     source: WeakDepthRange,
     stencil: bool,
+    htile: HtileEvidence,
     queue_source: DirectQueueSource,
     submission: u64,
 }
@@ -272,36 +402,140 @@ impl WeakDepthRange {
     }
 }
 
-impl PhysicalDepthAuthority {
-    fn live(&self) -> Option<PhysicalDepthRead> {
-        Some(PhysicalDepthRead {
+impl DepthAuthority {
+    fn live(&self) -> Option<DepthPlaneRead> {
+        // Even a logical view names this allocation. Unclassified writes
+        // to its metadata can change the interpretation of its samples.
+        Some(DepthPlaneRead {
             texture: self.texture.upgrade()?, metadata: self.metadata.live()?, source: self.source.live()?, stencil: self.stencil,
         })
     }
 }
 
-fn earlier_depth_producer(consumer: DirectQueueSource, producer: DirectQueueSource, logical_srv: bool) -> bool {
+fn earlier_depth_producer(consumer: DirectQueueSource, producer: DirectQueueSource, access: DepthAccess) -> bool {
     let DirectQueueSource::GuestDirect(owner) = producer else { return false };
     // Both sides use this same physical Direct FIFO. The resource ledger
     // already checks the native queue, live backing and overlapping writes.
     // Only a logical plane SRV can cross guest queue identity here.
     consumer == DirectQueueSource::GuestDirect(owner)
-        || logical_srv && matches!(consumer, DirectQueueSource::GuestCompute(_))
+        || access == DepthAccess::NativeSrv && matches!(consumer, DirectQueueSource::GuestCompute(_))
 }
 
 #[cfg(test)]
 #[test]
 fn only_a_compute_fallback_plane_srv_can_cross_the_direct_guest_identity() {
     use DirectQueueSource::{GuestCompute, GuestDirect, Internal};
-    assert!(earlier_depth_producer(GuestDirect(1), GuestDirect(1), false));
-    assert!(earlier_depth_producer(GuestCompute(2), GuestDirect(1), true));
-    assert!(!earlier_depth_producer(GuestCompute(2), GuestDirect(1), false));
-    assert!(!earlier_depth_producer(GuestDirect(3), GuestDirect(1), true));
-    assert!(!earlier_depth_producer(Internal, GuestDirect(1), true));
-    assert!(!earlier_depth_producer(GuestCompute(2), Internal, true));
+    use DepthAccess::{NativeSrv, PhysicalAttachment};
+    assert!(earlier_depth_producer(GuestDirect(1), GuestDirect(1), PhysicalAttachment));
+    assert!(earlier_depth_producer(GuestCompute(2), GuestDirect(1), NativeSrv));
+    assert!(!earlier_depth_producer(GuestCompute(2), GuestDirect(1), PhysicalAttachment));
+    assert!(!earlier_depth_producer(GuestDirect(3), GuestDirect(1), NativeSrv));
+    assert!(!earlier_depth_producer(Internal, GuestDirect(1), NativeSrv));
+    assert!(!earlier_depth_producer(GuestCompute(2), Internal, NativeSrv));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires native Direct D3D12 ordinary XMem"]
+fn logical_depth_authority_does_not_certify_htile_or_survive_backing_changes() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use crate::{object, resource};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_TYPELESS, DXGI_SAMPLE_DESC};
+    use windows::core::Interface;
+
+    let host = super::host().context("native Direct host")?;
+    let tile = crate::pagebuf::TILE;
+    let mut section = gpu_va::OrdinarySectionFixture::new(4);
+    let alias = section.alias_address();
+    let first = gpu_va::section_texture(section.address(0), 2 * tile).context("first depth backing")?;
+    let same_pages = gpu_va::section_texture(alias, 2 * tile).context("aliased depth backing")?;
+    let second = gpu_va::section_texture(section.address(2 * tile as usize), 2 * tile).context("second depth backing")?;
+    let null = std::ptr::null();
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 16,
+        DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R16_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..Default::default()
+    };
+    let props = [1u32, 0, 0, 0, 0];
+    let guid = ID3D12Resource::IID;
+    let iid = object::guid(guid.data1, guid.data2, guid.data3, guid.data4);
+    let mut guest = null;
+    assert_eq!(resource::create_committed(null, props.as_ptr().cast(), 0, (&raw const desc).cast(),
+        0x10, null.cast(), &iid, &mut guest), object::S_OK);
+    let texture = resource::host_copy(guest).context("native D16")?;
+    resource::resource_release(guest);
+
+    let range = |target: &Arc<gpu_va::Region>, offset, bytes| gpu_va::GpuRead { target: target.clone(), offset, bytes };
+    let metadata = range(&first, 0, tile);
+    let source = range(&first, tile, tile);
+    let logical = DepthAccess::NativeSrv;
+    let physical = DepthAccess::PhysicalAttachment;
+    let list = host.new_list()?;
+    list.note_depth_producer(texture.clone(), metadata.clone(), [Some(source.clone()), None], HtileEvidence::Unverified);
+    assert!(list.has_depth_producer(&texture, &metadata, &source, false, logical));
+    assert!(!list.has_depth_producer(&texture, &metadata, &source, false, physical));
+    assert!(!list.require_submitted_depth(texture.clone(), metadata.clone(), source.clone(), false, physical));
+    assert!(!list.has_depth_producer(&texture, &range(&same_pages, 0, tile), &range(&same_pages, tile, tile), false, logical));
+    let mut authorities = DirectDepthAuthorities::default();
+    let queue = DirectQueueSource::GuestDirect(1);
+    let publish = |authorities: &mut DirectDepthAuthorities, list: &HostList, submission| {
+        list.close();
+        let plan = list.deferred().closed_native.clone().expect("depth authority recording");
+        authorities.visit(list, Some(&plan), queue, submission);
+    };
+    publish(&mut authorities, &list, 1);
+    let prior = &authorities.0[0];
+    assert_eq!(prior.htile, HtileEvidence::Unverified);
+    assert!(prior.live().is_some());
+
+    let reader = host.new_list()?;
+    assert!(reader.require_submitted_depth(texture.clone(), metadata.clone(), source.clone(), false, logical));
+    let independent_head = host.new_list()?;
+    independent_head.defer_native_read(range(&second, 0, tile));
+    publish(&mut authorities, &independent_head, 2);
+    publish(&mut authorities, &reader, 2);
+    {
+        let reader = reader.deferred();
+        let request = &reader.closed_native.as_ref().expect("sealed depth reader").external_depth_reads[0];
+        let producer = &authorities.0[0];
+        assert!(!request.completed_producer(producer, queue, &host.queue, 0));
+        assert!(request.completed_producer(producer, queue, &host.queue, 1));
+        assert!(!request.completed_producer(producer, DirectQueueSource::GuestDirect(2), &host.queue, 1));
+    }
+    assert!(independent_head.can_share_selector_fence(&reader));
+    assert!(!list.can_share_selector_fence(&reader), "the depth producer cannot share its consumer's submission number");
+
+    let replacement = host.new_list()?;
+    let new_metadata = range(&second, 0, tile);
+    let new_samples = range(&second, tile, tile);
+    replacement.note_depth_producer(texture.clone(), new_metadata.clone(), [Some(new_samples.clone()), None], HtileEvidence::Verified);
+    assert!(replacement.has_depth_producer(&texture, &new_metadata, &new_samples, false, physical));
+    assert!(!replacement.require_submitted_depth(texture.clone(), metadata.clone(), source.clone(), false, logical));
+    publish(&mut authorities, &replacement, 3);
+    assert_eq!(authorities.0.len(), 1);
+    let verified = &authorities.0[0];
+    assert!(verified.live().expect("live replacement").source.same_range(&new_samples));
+    assert!(verified.htile.supports(physical));
+    section.write(2 * tile as usize, &[0x35; 4]);
+    assert!(verified.live().is_none());
+
+    let replay = host.new_list()?;
+    replay.note_depth_producer(texture.clone(), metadata.clone(), [Some(source.clone()), None], HtileEvidence::Unverified);
+    replay.defer_native_write(gpu_va::GpuWrite { target: same_pages, offset: tile, bytes: 4, stores: None, htile: None });
+    // The overlap is resolved under the physical lease at issue.
+    publish(&mut authorities, &replay, 4);
+    assert!(authorities.is_empty());
+    Ok(())
 }
 
 impl DirectDepthAuthorities {
+    fn forget_native_plane(&mut self, texture: &Arc<resource::HostTexture>, stencil: bool) {
+        let native = Arc::downgrade(texture);
+        self.0.retain(|entry| entry.stencil != stencil || !entry.texture.ptr_eq(&native));
+    }
+
     pub(super) fn begin(&mut self, queue: &ID3D12CommandQueue) {
         self.0.retain(|entry| {
             let live = entry.live();
@@ -316,12 +550,8 @@ impl DirectDepthAuthorities {
     /// Validate in issue order after the resource ledger has reserved the ranges.
     pub(super) fn visit(&mut self, list: &HostList, plan: Option<&NativeAccessPlan>, queue_source: DirectQueueSource, submission: u64) {
         let deferred = list.deferred();
-        let names_plane = |read: &PhysicalDepthRead, other: &PhysicalDepthRead| {
-            Arc::ptr_eq(&read.texture, &other.texture) && read.stencil == other.stencil
-                && read.metadata.same_range(&other.metadata) && read.source.same_range(&other.source)
-        };
-        let range_written = |read: &PhysicalDepthRead, steps: &[Step]| depth_plane_has_deferred_write(&read.metadata, &read.source, steps);
-        let native_write = |read: &PhysicalDepthRead, writes: &[gpu_va::GpuWrite]| {
+        let range_written = |read: &DepthPlaneRead, steps: &[Step]| depth_plane_has_deferred_write(&read.metadata, &read.source, steps);
+        let native_write = |read: &DepthPlaneRead, writes: &[gpu_va::GpuWrite]| {
             writes.iter().any(|write| {
                 if same_htile_interval(write, &read.metadata) && write.htile.is_some_and(|tag| tag.preserves(read.stencil)) {
                     return false;
@@ -337,38 +567,39 @@ impl DirectDepthAuthorities {
             for request in &plan.external_depth_reads {
                 let requested = &request.read;
                 let producer = self.0.iter().find(|entry| (entry.submission == submission || entry.submission < submission
-                    && earlier_depth_producer(queue_source, entry.queue_source, request.logical_srv))
-                    && entry.live().is_some_and(|known| names_plane(&known, requested)));
+                    && earlier_depth_producer(queue_source, entry.queue_source, request.access))
+                    && entry.htile.supports(request.access)
+                    && entry.live().is_some_and(|known| request.matches(&known)));
                 let overwritten = range_written(requested, &deferred.copies[..request.steps_before])
                     || native_write(requested, &plan.writes[..request.writes_before]);
                 if producer.is_none() || overwritten
                 {
                     #[cfg(feature = "diagnostics")]
                     {
-                        let candidates = self.0.iter().filter(|entry| entry.live().is_some_and(|known| names_plane(&known, requested)))
-                            .map(|entry| (entry.queue_source, entry.submission)).collect::<Vec<_>>();
+                        let candidates = self.0.iter().filter(|entry| entry.live().is_some_and(|known| request.matches(&known)))
+                            .map(|entry| (entry.queue_source, entry.submission, entry.htile)).collect::<Vec<_>>();
                         // SAFETY: the pending descriptor retains its native texture through submission.
                         let format = unsafe { requested.texture.texture.GetDesc() }.Format.0;
                         tracing::error!(target: "xorcist_gpu::htile_binding", ?queue_source, submission, format,
                             serial = requested.texture.serial, metadata = ?(requested.metadata.target.address(), requested.metadata.offset, requested.metadata.bytes),
                             samples = ?(requested.source.target.address(), requested.source.offset, requested.source.bytes),
-                            logical_srv = request.logical_srv, ?candidates,
+                            access = ?request.access, ?candidates,
                             stack = %std::backtrace::Backtrace::force_capture(), "physical depth producer check failed");
                     }
                     let known = producer.is_some();
                     super::fail(format_args!(
-                        "physical depth access has no valid ordered producer: address={:#x}, plane={}, submission={submission}, queue_source={queue_source:?}, list={:?}, preceding_producer={known}, preceding_write={overwritten}",
-                        requested.metadata.target.address(), u32::from(requested.stencil), list.list,
+                        "depth access has no valid ordered producer: address={:#x}, plane={}, access={:?}, submission={submission}, queue_source={queue_source:?}, list={:?}, preceding_producer={known}, preceding_write={overwritten}",
+                        requested.metadata.target.address(), u32::from(requested.stencil), request.access, list.list,
                     ));
                 }
-                if request.logical_srv && matches!(queue_source, DirectQueueSource::GuestCompute(_)) {
+                if request.access == DepthAccess::NativeSrv && matches!(queue_source, DirectQueueSource::GuestCompute(_)) {
                     tracing::debug!(target: "xorcist_gpu::htile_binding", ?queue_source, submission,
                         producer = producer.map(|entry| entry.submission), address = requested.metadata.target.address(),
                         plane = u32::from(requested.stencil), "retained an ordered depth/stencil SRV on the Direct fallback for Compute");
                 }
                 tracing::trace!(address = format_args!("{:#x}", requested.metadata.target.address()), ?queue_source,
                     producer = producer.map(|entry| entry.submission), submission, host_list = ?list.list,
-                    "admitted physical depth from an ordered producer");
+                    access = ?request.access, "admitted depth from an ordered producer");
             }
         }
         self.0.retain(|entry| entry.live().is_some_and(|read| !range_written(&read, &deferred.copies) && plan.is_none_or(|plan| {
@@ -379,19 +610,21 @@ impl DirectDepthAuthorities {
         for producer in &plan.physical_depth_producers {
             for (index, plane) in producer.planes.iter().enumerate() {
                 let Some(plane) = plane else { continue };
-                let read = PhysicalDepthRead { texture: producer.texture.clone(), metadata: producer.metadata.clone(),
+                let read = DepthPlaneRead { texture: producer.texture.clone(), metadata: producer.metadata.clone(),
                     source: plane.source.clone(), stencil: index == 1 };
+                // Reusing a native plane for a new producer retires its old
+                // association even if later writes invalidate the new one.
+                self.forget_native_plane(&read.texture, read.stencil);
                 if !range_written(&read, &deferred.copies[plane.steps_end..])
                     && !native_write(&read, &plan.writes[plane.writes_end..])
                     && let (Some(metadata), Some(source)) = (WeakDepthRange::new(&read.metadata), WeakDepthRange::new(&read.source))
                 {
-                    self.0.retain(|entry| entry.live().is_some_and(|known| !names_plane(&known, &read)));
-                    self.0.push(PhysicalDepthAuthority {
-                        texture: Arc::downgrade(&read.texture), metadata, source, stencil: read.stencil, queue_source, submission,
+                    self.0.push(DepthAuthority {
+                        texture: Arc::downgrade(&read.texture), metadata, source, stencil: read.stencil, htile: plane.htile, queue_source, submission,
                     });
                     tracing::trace!(?queue_source, submission, stencil = read.stencil, address = read.metadata.target.address(),
-                        host_list = ?list.list, section = read.metadata.target.is_section_texture(),
-                        "registered ordered physical Depth/Stencil producer");
+                        host_list = ?list.list, htile = ?plane.htile, section = read.metadata.target.is_section_texture(),
+                        "registered ordered depth/stencil producer");
                 }
             }
         }
@@ -399,6 +632,37 @@ impl DirectDepthAuthorities {
 
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl super::Host {
+    /// Observe the existing authority at a refused barrier. This is an
+    /// observation of submitted Windows work, including any stale entries.
+    pub(crate) fn report_depth_authorities(&self, address: u64, backing: Option<&gpu_va::GpuRead>, texture: Option<&Arc<resource::HostTexture>>) {
+        let Ok(authorities) = self.depth_authorities.try_lock() else {
+            tracing::debug!(target: "xorcist_gpu::htile_binding", address, "depth authority is busy at refused transition");
+            return;
+        };
+        let mut producers = 0;
+        for entry in &authorities.0 {
+            let same_texture = texture.is_some_and(|texture| std::ptr::eq(entry.texture.as_ptr(), Arc::as_ptr(texture)));
+            let target = entry.metadata.target.upgrade();
+            let same_backing = backing.zip(target.as_ref()).is_some_and(|(read, target)| Arc::ptr_eq(&read.target, target));
+            let metadata_address = target.and_then(|target| target.address().checked_add(entry.metadata.offset));
+            let in_placement = metadata_address.is_some_and(|metadata| {
+                metadata == address || backing.is_some_and(|read| metadata >= address && metadata - address < read.bytes)
+            });
+            if same_texture || same_backing || in_placement {
+                producers += 1;
+                let live = entry.live().is_some();
+                tracing::info!(target: "xorcist_gpu::htile_binding", address, ?metadata_address, same_texture, same_backing, live,
+                    plane = u32::from(entry.stencil), htile = ?entry.htile, source = ?entry.queue_source,
+                    submission = entry.submission, "submitted depth authority at refused transition");
+            }
+        }
+        tracing::info!(target: "xorcist_gpu::htile_binding", address,
+            texture = texture.map(|entry| entry.serial), producers, "depth authority census at refused transition");
     }
 }
 
@@ -497,7 +761,7 @@ impl SectionRootRead {
 
     fn retain_ordinary_aliases<'a>(&mut self, attachments: impl Iterator<Item = &'a gpu_va::GpuRead>) {
         // A read copied at issue keeps them whatever it shows now: pages may be shown there later.
-        if (self.physical.as_ref().is_some_and(Vec::is_empty) && !self.deferred_copy) || crate::list::thin::on() {
+        if self.physical.as_ref().is_some_and(Vec::is_empty) && !self.deferred_copy {
             return;
         }
         for attachment in attachments {
@@ -683,13 +947,17 @@ pub(crate) struct NativeAccessPlan {
     pub(crate) acceleration_writes: Vec<Arc<hwrt::HostAs>>,
     pub(crate) graphics_aliases: Vec<Vec<gpu_va::TextureAccess>>,
     pub(super) stencil_roots: Vec<SectionRootRead>,
+    // Recording-only index. An unusual remap can give one address range
+    // several physical proofs, which remain in their original order.
+    stencil_root_index: HashMap<(usize, usize), (usize, Vec<usize>)>,
     /// The last verified proof for each sparse range in this recording.
     sparse_roots: std::collections::BTreeMap<(usize, usize), SparseRoot>,
     /// Signature and GPU address of the last immutable sparse table.
     sparse_table: Option<(usize, Vec<[u32; 3]>, u64)>,
     ordered_textures: Vec<Arc<resource::HostTexture>>,
-    pub(super) physical_depth_producers: Vec<PhysicalDepthProducer>,
-    external_depth_reads: Vec<PhysicalDepthRequest>,
+    byte_atomic_scratch: Vec<crate::byte_texture::Scratch>,
+    pub(super) physical_depth_producers: Vec<DepthProducer>,
+    external_depth_reads: Vec<DepthRequest>,
     physical_depth_releases: Vec<(Arc<gpu_va::Region>, usize)>,
     stencil_clear_steps: Vec<(usize, usize)>,
     pub(super) stencil_attachment: Option<gpu_va::GpuRead>,
@@ -697,9 +965,10 @@ pub(crate) struct NativeAccessPlan {
     pub(super) conditional_prefix: Option<Arc<crate::conditional_depth::Snapshot>>,
     pub(super) conditional_suffix: Option<Arc<crate::conditional_depth::Snapshot>>,
     pub(super) bindless_snapshot: Option<Arc<crate::bindless_snapshot::Snapshot>>,
+    pub(super) private_selector_tail: bool,
     mesh_refusal: Option<String>,
     pub(super) mesh_selector_sources: Vec<crate::bindless_snapshot::Source>,
-    pub(super) mesh_selector_proof: Option<crate::bindless_snapshot::Proof>,
+    pub(super) mesh_selector_proof: Option<crate::bindless_snapshot::ProofRounds>,
     pub(super) draw_bindings: Option<DrawBindings>,
     repeat_blas: Option<Mutex<hwrt::RepeatBlas>>,
     blas_scratch: Option<(u64, u64)>,
@@ -709,26 +978,42 @@ pub(crate) struct NativeAccessPlan {
 pub(super) struct DrawBindings {
     accesses: Vec<gpu_va::TextureAccess>,
     section_roots: Vec<usize>,
+    seen_section_roots: HashSet<usize>,
 }
 
 impl NativeAccessPlan {
     fn note_draw_section_root(&mut self, index: usize) {
         if let Some(draw) = &mut self.draw_bindings
-            && !draw.section_roots.contains(&index)
+            && draw.seen_section_roots.insert(index)
         {
             draw.section_roots.push(index);
         }
     }
 
+    fn find_stencil_root(&self, address: usize, bytes: usize, matches: impl Fn(&SectionRootRead) -> bool) -> Option<usize> {
+        let (first, rest) = self.stencil_root_index.get(&(address, bytes))?;
+        std::iter::once(*first).chain(rest.iter().copied()).find(|&index| matches(&self.stencil_roots[index]))
+    }
+
+    fn retain_stencil_root(&mut self, root: SectionRootRead) -> usize {
+        let index = self.stencil_roots.len();
+        self.stencil_root_index.entry((root.address, root.bytes))
+            .and_modify(|(_, rest)| rest.push(index)).or_insert_with(|| (index, Vec::new()));
+        self.stencil_roots.push(root);
+        index
+    }
+
     pub(super) fn end_sparse_preparation(&mut self) {
         self.sparse_roots.clear();
         self.sparse_table = None;
+        self.stencil_root_index = HashMap::new();
     }
 
     pub(super) fn clear_stencil_tracking(&mut self) {
         self.stencil_roots.clear();
         self.end_sparse_preparation();
         self.ordered_textures.clear();
+        self.byte_atomic_scratch.clear();
         self.physical_depth_producers.clear();
         self.external_depth_reads.clear();
         self.physical_depth_releases.clear();
@@ -767,6 +1052,12 @@ impl NativeAccessPlan {
 }
 
 impl HostList {
+    pub(crate) fn allows_early_preparation(&self) -> bool {
+        // Native resource plans own submit-time lifetimes and ordered GPU
+        // work. These plans stay at their recording's immediate issue point.
+        self.deferred().closed_native.is_none()
+    }
+
     /// Reuse scratch between BLAS waves of this recording. Each wave ends
     /// with a UAV barrier and the allocating list retains the lease.
     pub(crate) fn blas_scratch(&self, bytes: u64, allocate: impl FnOnce() -> Option<u64>) -> Option<u64> {
@@ -794,6 +1085,115 @@ impl HostList {
         self.deferred().closed_native.as_ref()?.bindless_snapshot.clone()
     }
 
+    pub(crate) fn mark_private_selector_tail(&self) {
+        self.deferred().recording_native.private_selector_tail = true;
+    }
+
+    pub(crate) fn private_selector_refusal(&self) -> Option<&'static str> {
+        let deferred = self.deferred();
+        let Some(plan) = &deferred.closed_native else { return Some("unsealed recording") };
+        // The list was opened for a selector checkpoint. There can be
+        // neither original guest effects nor a second publication in it.
+        // Native resource and descriptor preparation still runs at issue.
+        if !plan.private_selector_tail || plan.bindless_snapshot.is_none() {
+            return Some("not a private selector prefix");
+        }
+        // Mapped selector reads keep their ordinary reservation and producer
+        // fences. The shared submission acquires them before both Executes.
+        // The guarded head may not publish a producer they could depend on.
+        if !plan.writes.is_empty() || !plan.depth_writes.is_empty() || !plan.physical_depth_producers.is_empty()
+            || !plan.physical_depth_releases.is_empty() || !plan.acceleration_writes.is_empty() {
+            return Some("native producer in prefix");
+        }
+        if !plan.ordering.is_empty() || !plan.graphics_aliases.is_empty() {
+            return Some("explicit ordering or aliasing in prefix");
+        }
+        // An SRV detile reads the ordered guest backing and materialises
+        // its host texture within the native Execute of this prefix. This
+        // is eligible only while the plan has no guest-visible publisher.
+        if plan.detiles.iter().any(|use_| use_.alias.as_ref().is_some_and(|alias| alias.writable)) {
+            return Some("writable detile in prefix");
+        }
+        // A Direct depth SRV can depend on an already published producer.
+        // DirectDepthAuthorities still validates it in Execute order after
+        // the ledger has reserved its ranges. No producer in the paired
+        // Draw can become visible early through the shared submission number.
+        if !plan.depth_reads.is_empty() || plan.conditional_prefix.is_some() || plan.conditional_suffix.is_some() {
+            return Some("conditional depth dependency in prefix");
+        }
+        if !plan.acceleration_reads.is_empty() {
+            return Some("acceleration dependency in prefix");
+        }
+        if plan.descriptors.iter().any(|record| record.static_stamp().is_none()) {
+            return Some("descriptor needs a native patch at issue");
+        }
+        if !deferred.backs.is_empty() || !deferred.back_wanted.is_empty() || !deferred.texture_backs.is_empty()
+            || !deferred.placed_written.is_empty() || deferred.card_written_any {
+            return Some("guest writeback in prefix");
+        }
+        // Texture staging is a CPU read of the declared guest span. Its
+        // upload and detile preludes remain in the native Execute of this
+        // prefix, with their ordinary resource state and queue dependencies.
+        // Exact CBV copies also write only upload storage owned by the list.
+        for step in &deferred.copies {
+            match step {
+                Step::Texture(..) | Step::Host(_, _, _, super::HostWork::TextureUploadAccounting)
+                | Step::Fill(..) | Step::Refresh(..) | Step::ExactCopy(..) => {}
+                Step::Host(..) => return Some("untagged CPU preparation in prefix"),
+                Step::Copy(..) | Step::Placed(_) => return Some("CPU copy in prefix"),
+                Step::Run(_) | Step::Plane(..) | Step::GpuWrite(..) => return Some("nonprivate CPU preparation in prefix"),
+            }
+        }
+        if !matches!(deferred.writes.as_slice(), [(_, crate::queue::Written::BindlessSnapshot, _)]) {
+            return Some("guest completion write in prefix");
+        }
+        None
+    }
+
+    pub(crate) fn can_share_selector_fence(&self, tail: &HostList) -> bool {
+        {
+            let deferred = self.deferred();
+            let Some(plan) = &deferred.closed_native else { return false };
+            // The look-ahead must not move any title memory refresh in
+            // front of a CPU-visible writeback from the guarded command.
+            if !plan.writes.is_empty() || !plan.depth_writes.is_empty() || !plan.acceleration_writes.is_empty()
+                || !plan.physical_depth_producers.is_empty() || !plan.physical_depth_releases.is_empty()
+                || opaque_cpu_effects(&deferred)
+                || !deferred.texture_backs.is_empty()
+                || deferred.copies.iter().any(|step| matches!(step, Step::GpuWrite(..)))
+            {
+                return false;
+            }
+        }
+        super::can_prepare_together(std::iter::once(self), &[tail], true)
+    }
+
+    pub(crate) fn can_pipeline_selector_prefix(&self) -> bool {
+        // A separate submission can see native producers and mapping
+        // writebacks published at issue. Arbitrary BOP actions and host
+        // callbacks still require the protected head to retire first.
+        super::late() && !crate::asked_for!("XORCIST_FILL_TITLE") && !opaque_cpu_effects(&self.deferred())
+    }
+
+    pub(crate) fn selector_prefix_reads_declared_spans(&self) -> bool {
+        // The opportunistic prelude-upload path gathers CPU spans after the
+        // flight overlap check. Keep those uploads in the regular FIFO.
+        self.deferred().prelude_uploads.is_empty()
+    }
+
+    pub(crate) fn selector_prefix_has_completed_depth(&self, source: DirectQueueSource) -> bool {
+        let Some(plan) = self.deferred().closed_native.clone() else { return false };
+        if plan.external_depth_reads.is_empty() { return true }
+        let Some(host) = super::host() else { return false };
+        let authorities = host.depth_authorities.lock().unwrap_or_else(|e| e.into_inner());
+        let finished = FINISHED.load(Ordering::Acquire);
+        // An early prefix may only borrow depth already published at a
+        // completed fence. Issue still reserves the ranges and checks the
+        // exact producer again with the ordinary Direct path.
+        plan.external_depth_reads.iter().all(|request| authorities.0.iter().any(|authority|
+            request.completed_producer(authority, source, &host.queue, finished)))
+    }
+
     pub(crate) fn refuse_mesh(&self, reason: String) {
         self.deferred().recording_native.mesh_refusal = Some(reason);
     }
@@ -802,16 +1202,31 @@ impl HostList {
         self.deferred().recording_native.mesh_refusal.take()
     }
 
-    pub(crate) fn retain_mesh_proof(&self, proof: crate::bindless_snapshot::Proof, sources: Vec<crate::bindless_snapshot::Source>) {
+    pub(crate) fn retain_mesh_proof(&self, proof: crate::bindless_snapshot::ProofRounds, sources: Vec<crate::bindless_snapshot::Source>) {
         let mut deferred = self.deferred();
         deferred.recording_native.mesh_selector_proof = Some(proof);
         deferred.recording_native.mesh_selector_sources = sources;
     }
 
+    pub(crate) fn retain_selector_sources(&self, sources: Vec<crate::bindless_snapshot::Source>) {
+        self.deferred().recording_native.mesh_selector_sources.extend(sources);
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn report_sparse_miss(&self, index: u32) {
-        if let Some(proof) = self.deferred().closed_native.as_ref().and_then(|plan| plan.mesh_selector_proof.as_ref()) {
-            proof.report_sparse_miss(index);
+        let plan = self.deferred().closed_native.clone();
+        if let Some(plan) = plan {
+            if let Some(proof) = &plan.mesh_selector_proof {
+                proof.report_sparse_miss(index);
+            }
+            // The guest may publish another SRV after the recording selected
+            // this generation. Report the retained record beside the live slot.
+            for (handle, words, view) in plan.descriptors.iter()
+                .filter_map(|record| record.recorded_view_at(index)).take(4)
+            {
+                tracing::warn!(index, handle = format_args!("{handle:#x}"), ?words, ?view,
+                    "sparse texture record retained by the completed draw");
+            }
         }
     }
 
@@ -946,20 +1361,18 @@ impl HostList {
         }
         let (_, backings) = gpu_va::private_xmem_snapshot(address, bytes);
         let mut deferred = self.deferred();
-        let checks = &mut deferred.recording_native.stencil_roots;
+        let plan = &mut deferred.recording_native;
         let physical = Some(physical);
-        let at = checks.iter().position(|entry| entry.address == address_usize && entry.bytes == bytes_usize
-            && entry.physical == physical && entry.legacy_attachment.as_deref() == Some(backings.as_ref()))
-            .unwrap_or_else(|| {
-                let at = checks.len();
-                checks.push(SectionRootRead { address: address_usize, bytes: bytes_usize, physical,
+        let at = plan.find_stencil_root(address_usize, bytes_usize, |entry|
+            entry.physical == physical && entry.legacy_attachment.as_deref() == Some(backings.as_ref()))
+            .unwrap_or_else(|| plan.retain_stencil_root(SectionRootRead { address: address_usize, bytes: bytes_usize, physical,
                     legacy_attachment: Some(backings), ledger_private: false, ordinary_aliases: Vec::new(), deferred_copy: false,
                     #[cfg(feature = "diagnostics")]
-                    origin: std::panic::Location::caller() });
-                at
-            });
-        checks[at].retain_ordinary_aliases(attachments.iter());
-        deferred.recording_native.note_draw_section_root(at);
+                    origin: std::panic::Location::caller() }));
+        if !crate::list::thin::on() {
+            plan.stencil_roots[at].retain_ordinary_aliases(attachments.iter());
+        }
+        plan.note_draw_section_root(at);
         true
     }
 
@@ -981,9 +1394,45 @@ impl HostList {
         }
     }
 
-    pub(crate) fn defer_exact_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
+    pub(crate) fn take_byte_atomic_scratch(&self, extent: [u64; 2]) -> Option<Arc<resource::HostTexture>> {
         let mut deferred = self.deferred();
-        deferred.copies.push(super::Step::ExactCopy(dst as usize, src as usize, len));
+        let scratch = &mut deferred.recording_native.byte_atomic_scratch;
+        let index = scratch.iter().position(|(size, _)| *size == extent)?;
+        Some(scratch.swap_remove(index).1)
+    }
+
+    /// Only after recording writeback. Another use in this recording orders
+    /// its own widening against that read through the texture state tracker.
+    pub(crate) fn recycle_byte_atomic_scratch(&self, extent: [u64; 2], texture: Arc<resource::HostTexture>) {
+        self.deferred().recording_native.byte_atomic_scratch.push((extent, texture));
+    }
+
+    /// Take one spare from the recording. The native access plan and
+    /// descriptors still hold the texture if this list used it. The caller
+    /// must keep the spare out of circulation until the list's fence.
+    pub(crate) fn park_byte_atomic_scratch(&self) -> Option<crate::byte_texture::Scratch> {
+        self.deferred().recording_native.byte_atomic_scratch.pop()
+    }
+
+    pub(super) fn end_byte_atomic_preparation(&self) {
+        // The ordered texture and descriptors hold what execution names.
+        // Availability for another widening ends with this recording.
+        self.deferred().recording_native.byte_atomic_scratch.clear();
+    }
+
+    pub(crate) fn defer_exact_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
+        self.exact_copy(dst, src, len, None);
+    }
+
+    pub(crate) fn defer_selector_constant(&self, dst: *mut u8, src: *const u8, len: usize) -> Arc<crate::bindless_snapshot::ConstantBytes> {
+        let saved = Arc::new(crate::bindless_snapshot::ConstantBytes::default());
+        self.exact_copy(dst, src, len, Some(saved.clone()));
+        saved
+    }
+
+    fn exact_copy(&self, dst: *mut u8, src: *const u8, len: usize, saved: Option<Arc<crate::bindless_snapshot::ConstantBytes>>) {
+        let mut deferred = self.deferred();
+        deferred.copies.push(super::Step::ExactCopy(dst as usize, src as usize, len, saved));
         deferred.title_written();
         self.changed_something();
     }
@@ -1076,9 +1525,16 @@ impl HostList {
         })
     }
 
-    pub(crate) fn note_physical_depth_producer(&self, texture: Arc<resource::HostTexture>, metadata: gpu_va::GpuRead,
-        planes: [Option<gpu_va::GpuRead>; 2],
+    pub(crate) fn note_depth_producer(&self, texture: Arc<resource::HostTexture>, metadata: gpu_va::GpuRead,
+        planes: [Option<gpu_va::GpuRead>; 2], htile: HtileEvidence,
     ) {
+        #[cfg(feature = "diagnostics")]
+        if resource::depth_ledger_watched(metadata.target.address(), metadata.target.size()) {
+            tracing::info!(target: "xorcist_gpu::depth_ledger", address = metadata.target.address(),
+                offset = metadata.offset, bytes = metadata.bytes, serial = texture.serial,
+                planes = ?planes.each_ref().map(Option::is_some), ?htile, list = ?self.list,
+                "recorded depth producer");
+        }
         let mut deferred = self.deferred();
         let steps_end = deferred.copies.len();
         deferred.gpu_written.clear();
@@ -1098,14 +1554,34 @@ impl HostList {
         {
             for (slot, source) in previous.planes.iter_mut().zip(planes) {
                 if let Some(source) = source {
-                    *slot = Some(PhysicalDepthPlane { source, writes_end, steps_end });
+                    *slot = Some(DepthPlaneProducer { source, htile, writes_end, steps_end });
                 }
             }
             return;
         }
         plan.physical_depth_producers.retain(|entry| !Arc::ptr_eq(&entry.texture, &texture));
-        let planes = planes.map(|plane| plane.map(|source| PhysicalDepthPlane { source, writes_end, steps_end }));
-        plan.physical_depth_producers.push(PhysicalDepthProducer { texture, metadata, planes });
+        let planes = planes.map(|plane| plane.map(|source| DepthPlaneProducer { source, htile, writes_end, steps_end }));
+        plan.physical_depth_producers.push(DepthProducer { texture, metadata, planes });
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn report_recorded_depth_authorities(&self, this: crate::object::This) {
+        let address = resource::gpu_address(this);
+        let Some(backing) = resource::physical_htile_backing(this) else { return };
+        let Ok(deferred) = self.deferred.try_lock() else {
+            tracing::info!(target: "xorcist_gpu::depth_ledger", address, "recording busy at refused transition");
+            return;
+        };
+        let plan = &deferred.recording_native;
+        let producers = plan.physical_depth_producers.iter()
+            .filter(|entry| Arc::ptr_eq(&entry.metadata.target, &backing.target))
+            .map(|entry| (entry.texture.serial, entry.planes.each_ref().map(|plane| plane.as_ref().map(|plane| plane.htile))))
+            .collect::<Vec<_>>();
+        let writes = plan.writes.iter().filter(|write| Arc::ptr_eq(&write.target, &backing.target)).count();
+        let released = plan.physical_depth_releases.iter().any(|(target, _)| Arc::ptr_eq(target, &backing.target));
+        let (_, generation) = gpu_va::private_xmem_snapshot(address, backing.bytes);
+        tracing::info!(target: "xorcist_gpu::depth_ledger", address, ?this, list = ?self.list,
+            ?generation, ?producers, writes, released, "recorded depth authority at refused transition");
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1124,17 +1600,26 @@ impl HostList {
             "physical HTile producer at rejected clear");
     }
 
-    pub(super) fn require_submitted_physical_depth(
+    pub(super) fn require_submitted_depth(
         &self, texture: Arc<resource::HostTexture>, metadata: gpu_va::GpuRead, source: gpu_va::GpuRead,
-        stencil: bool, logical_srv: bool,
+        stencil: bool, access: DepthAccess,
     ) -> bool {
         if self.is_native_compute() || !(metadata.target.is_section_texture() || metadata.target.private_shadow().is_some()) {
             return false;
         }
-        if self.deferred().recording_native.physical_depth_releases.iter().any(|(target, _)| Arc::ptr_eq(target, &metadata.target)) {
-            return false;
+        {
+            let deferred = self.deferred();
+            let plan = &deferred.recording_native;
+            // A recorded producer supersedes earlier submissions for its
+            // native plane, even if its backing or HTile proof is unsuitable.
+            if plan.physical_depth_producers.iter().any(|producer| Arc::ptr_eq(&producer.texture, &texture)
+                && producer.planes[usize::from(stencil)].is_some())
+                || plan.physical_depth_releases.iter().any(|(target, _)| Arc::ptr_eq(target, &metadata.target))
+            {
+                return false;
+            }
         }
-        if logical_srv && stencil && !metadata.target.is_section_texture() {
+        if access == DepthAccess::NativeSrv && stencil && !metadata.target.is_section_texture() {
             self.defer_native_order(metadata.clone());
             self.defer_native_order(source.clone());
         } else {
@@ -1145,8 +1630,8 @@ impl HostList {
         let steps_before = deferred.copies.len();
         let plan = &mut deferred.recording_native;
         let writes_before = plan.writes.len();
-        plan.external_depth_reads.push(PhysicalDepthRequest {
-            read: PhysicalDepthRead { texture, metadata, source, stencil }, writes_before, steps_before, logical_srv,
+        plan.external_depth_reads.push(DepthRequest {
+            read: DepthPlaneRead { texture, metadata, source, stencil }, writes_before, steps_before, access,
         });
         true
     }
@@ -1159,14 +1644,14 @@ impl HostList {
         plan.physical_depth_releases.push((backing.target.clone(), plan.writes.len()));
     }
 
-    pub(super) fn has_physical_depth_producer(&self, texture: &Arc<resource::HostTexture>, metadata: &gpu_va::GpuRead,
-        plane: &gpu_va::GpuRead, stencil: bool,
+    pub(super) fn has_depth_producer(&self, texture: &Arc<resource::HostTexture>, metadata: &gpu_va::GpuRead,
+        plane: &gpu_va::GpuRead, stencil: bool, access: DepthAccess,
     ) -> bool {
         let deferred = self.deferred();
         let plan = &deferred.recording_native;
         let Some(producer) = plan.physical_depth_producers.iter().find(|entry| Arc::ptr_eq(&entry.texture, texture)
             && entry.metadata.same_range(metadata)).and_then(|entry| entry.planes[usize::from(stencil)].as_ref())
-            .filter(|known| known.source.same_range(plane)) else { return false };
+            .filter(|known| known.source.same_range(plane) && known.htile.supports(access)) else { return false };
         if deferred.copies.get(producer.steps_end..).is_none_or(|steps| depth_plane_has_deferred_write(metadata, plane, steps)) {
             return false;
         }
@@ -1390,9 +1875,8 @@ impl HostList {
                 "sparse texture physical range");
             return refuse("unclassified section mapping");
         };
-        if !physical.is_empty() && crate::list::thin::on() {
-            return refuse("section texture outside Direct recording");
-        }
+        // Thin recordings close into the same native plan as Direct recordings.
+        // Retain the attachment proof for the submission check in either case.
         if !disjoint_shader_sections(&physical, attachments.clone()) { return refuse("overlapping attachment section") }
         let (private_generation, backings) = gpu_va::private_xmem_snapshot(address, bytes);
         let ledger_private = gpu_va::private_backing_covers(address, end, &backings);
@@ -1404,17 +1888,13 @@ impl HostList {
             plan.stencil_roots[index].legacy_attachment.as_deref() == Some(backings.as_ref())
                 && plan.stencil_roots[index].physical == physical
         });
-        let index = previous.unwrap_or_else(|| {
-            let index = plan.stencil_roots.len();
-            plan.stencil_roots.push(SectionRootRead {
+        let index = previous.unwrap_or_else(|| plan.retain_stencil_root(SectionRootRead {
                 address: at, bytes: len, physical, legacy_attachment: Some(backings), ledger_private,
                 ordinary_aliases: Vec::new(), deferred_copy: false,
                 #[cfg(feature = "diagnostics")]
                 origin: std::panic::Location::caller(),
-            });
-            index
-        });
-        plan.stencil_roots[index].retain_ordinary_aliases(attachments);
+            }));
+        plan.stencil_roots[index].retain_ordinary_aliases(plan.stencil_attachment.iter().chain(&plan.colour_attachments));
         // Never publish a reusable observation across a mapping transition.
         // A non-reusable proof is still checked when the list is submitted.
         if mapping.is_multiple_of(2) && mapping == crate::watch::changes()
@@ -1496,20 +1976,18 @@ impl HostList {
                 super::fail(format_args!("mapped stencil shader read at {address:#x}+{bytes:#x} does not match its Shadow backing"));
             }
         }
-        let index = if let Some(index) = plan.stencil_roots.iter().position(|read| {
-            read.address == address_usize && read.bytes == bytes && read.physical == physical
-        }) {
+        let index = if let Some(index) = plan.find_stencil_root(address_usize, bytes, |read| read.physical == physical) {
             plan.stencil_roots[index].deferred_copy &= deferred_copy;
             index
         } else {
-            plan.stencil_roots.push(SectionRootRead { address: address_usize, bytes, physical,
+            plan.retain_stencil_root(SectionRootRead { address: address_usize, bytes, physical,
                 legacy_attachment: None, ledger_private: false, ordinary_aliases: Vec::new(), deferred_copy,
                 #[cfg(feature = "diagnostics")]
-                origin: std::panic::Location::caller() });
-            plan.stencil_roots.len() - 1
+                origin: std::panic::Location::caller() })
         };
+        // A deferred copy can see new section runs at issue in either recording mode.
         if deferred_copy {
-            plan.stencil_roots[index].retain_ordinary_aliases(attachments);
+            plan.stencil_roots[index].retain_ordinary_aliases(plan.stencil_attachment.iter().chain(&plan.colour_attachments));
         }
         plan.note_draw_section_root(index);
     }

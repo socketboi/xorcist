@@ -646,8 +646,8 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
-                for &i in &flight.order {
-                    for back in &flight.lists[i].host().deferred().backs {
+                for list in flight.recordings() {
+                    for back in &list.deferred().backs {
                         out.push(Writer {
                             shadow: None,
                             from: back.address,
@@ -823,7 +823,7 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut
                         });
                     }
                 }
-                Step::Host(_, (from, to), _) => {
+                Step::Host(_, (from, to), ..) => {
                     if let Some(w) = copies.iter().find(|w| meet((w.from, w.to), (*from, *to))) {
                         return Some(Seen {
                             host: true,
@@ -1158,7 +1158,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                &Step::ExactCopy(_, src, len) => Does::Read {
+                &Step::ExactCopy(_, src, len, _) => Does::Read {
                     from: src,
                     to: src.saturating_add(len),
                     asked: read_blocked(written, src, len),
@@ -1183,7 +1183,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                     to: at.saturating_add(len),
                     asked: touches(written, at, at.saturating_add(len)),
                 },
-                &Step::Host(_, (from, to), _) if from < to => Does::Read { from, to, asked: touches(written, from, to) },
+                &Step::Host(_, (from, to), ..) if from < to => Does::Read { from, to, asked: touches(written, from, to) },
                 Step::Refresh(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
@@ -3205,6 +3205,7 @@ mod tests {
             fence: 1,
             lists: Vec::new(),
             order: Vec::new(),
+            checked: None,
             card: None,
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,

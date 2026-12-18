@@ -1463,6 +1463,8 @@ pub(crate) extern "system" fn create_dsv(
     handle: u64,
 ) {
     #[cfg(all(windows, feature = "diagnostics"))]
+    crate::resource::trace_depth_view(resource, handle, "DSV");
+    #[cfg(all(windows, feature = "diagnostics"))]
     if tracing::enabled!(tracing::Level::DEBUG)
         && crate::resource::is_resource(resource)
         && crate::resource::mapped_htile(resource)
@@ -2844,8 +2846,18 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let buffer = match &view {
+        View::Constant(address, size) => Some((*address, u64::from(*size))),
+        View::Placed(false, resource, desc) if resource[0] == 1 && desc[1] == 1 => host::buffer_range(&view),
+        _ => None,
+    };
     let [i, generation] = words_for(view);
     let words = [VIEW_TAG, i, generation];
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some((address, bytes)) = buffer {
+        host::view_history::buffer_creation(handle, address, bytes, words);
+    }
     // Descriptor heap hooks: into the hooked view heap through our view of
     // it (its pages are read-only at the title's address), and noted.
     #[cfg(windows)]
@@ -2943,12 +2955,15 @@ fn with_view_at<R>(i: u32, generation: u32, read: impl FnOnce(&View) -> R) -> Op
 
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
+    raw_record_at(handle).filter(|words| words[0] == VIEW_TAG)
+}
+
+pub(crate) fn raw_record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
         return None;
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
-    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    (words[0] == VIEW_TAG).then_some(words)
+    Some(unsafe { (handle as *const [u32; 3]).read_unaligned() })
 }
 
 /// Keeps the guest heap owning a table record alive until the recording
@@ -2969,6 +2984,8 @@ pub(crate) struct SparseSlots {
     first: u32,
     count: u32,
     landed: bool,
+    // Unpublished, in the resident catalog, or superseded by a new view.
+    publication: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -2984,11 +3001,33 @@ impl SparseSlots {
             host.dynamic(count)?
         };
         object::add_ref(owner as This);
-        Some((Self { heap: owner, first, count, landed: false }, first))
+        Some((Self { heap: owner, first, count, landed: false, publication: Default::default() }, first))
     }
 
     pub(crate) fn first(&self) -> u32 {
         self.first
+    }
+
+    pub(crate) fn published(&self) -> bool {
+        self.publication.load(std::sync::atomic::Ordering::Acquire) == 1
+    }
+
+    pub(crate) fn try_publish(&self) -> bool {
+        self.publication.compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire).is_ok()
+    }
+
+    pub(crate) fn unpublish(&self) {
+        let _ = self.publication.compare_exchange(1, 0, std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire);
+    }
+
+    pub(crate) fn supersede(&self) -> bool {
+        self.publication.swap(2, std::sync::atomic::Ordering::AcqRel) == 1
+    }
+
+    pub(crate) fn retire_landed(lease: std::sync::Arc<Self>) {
+        if let Some(mut slot) = std::sync::Arc::into_inner(lease) { slot.landed = true; }
     }
 }
 
@@ -3067,9 +3106,7 @@ impl TableRecord {
     /// Only the last recording to release a sparse slot can retire its
     /// resource immediately, once that recording has passed its fence.
     pub(crate) fn release_landed_sparse(mut self) {
-        if let Some(mut slot) = self.sparse.take().and_then(std::sync::Arc::into_inner) {
-            slot.landed = true;
-        }
+        if let Some(slot) = self.sparse.take() { SparseSlots::retire_landed(slot); }
     }
 
     pub(crate) fn retain(heap: &Heap, handle: u64, expected: &View) -> Option<Self> {
@@ -3078,9 +3115,21 @@ impl TableRecord {
         if view_at(words[1], words[2]).as_ref() != Some(expected) {
             return None;
         }
+        Some(Self::retain_words(heap, handle, words))
+    }
+
+    /// A slot without an Xorcist view tag cannot supply a sparse table row.
+    /// Seal its exact bytes while the GPU check decides whether it is used.
+    pub(crate) fn retain_untagged(heap: &Heap, handle: u64) -> Option<Self> {
+        heap.index(handle)?;
+        let words = raw_record_at(handle)?;
+        (words[0] != VIEW_TAG).then(|| Self::retain_words(heap, handle, words))
+    }
+
+    fn retain_words(heap: &Heap, handle: u64, words: [u32; 3]) -> Self {
         let at = std::ptr::from_ref(heap) as usize;
         object::add_ref(at as This);
-        Some(Self { heap: at, handle, words, late: None, showing: None, sparse: None })
+        Self { heap: at, handle, words, late: None, showing: None, sparse: None }
     }
 
     pub(crate) fn still_shows_buffer(&self, slot: u32, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, raw: bool) -> bool {
@@ -3090,6 +3139,16 @@ impl TableRecord {
 
     pub(crate) fn static_stamp(&self) -> Option<(u64, [u32; 3])> {
         self.late.is_none().then_some((self.handle, self.words))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn recorded_view_at(&self, index: u32) -> Option<(u64, [u32; 3], Option<View>)> {
+        let (handle, words) = self.static_stamp()?;
+        let heap = heap(self.heap as This);
+        (heap.handle(index)? == handle).then(|| {
+            let view = (words[0] == VIEW_TAG).then(|| view_at(words[1], words[2])).flatten();
+            (handle, words, view)
+        })
     }
 
     pub(crate) fn retain_showing(
@@ -3249,7 +3308,7 @@ impl TableRecord {
     fn resolve(&self, captured: Option<&CapturedView>) -> bool {
         let Some(late) = &self.late else {
             let host = || heap(self.heap as This).host();
-            return (self.sparse.is_some() || record_at(self.handle) == Some(self.words))
+            return (self.sparse.is_some() || raw_record_at(self.handle) == Some(self.words))
                 && self.showing.as_ref().is_none_or(|(slot, resource)| {
                     host().is_some_and(|host| host.shows(*slot, resource) == Some(true))
                 }) && (self.showing.is_some() || self.sparse.as_ref().is_none_or(|lease| {
@@ -3351,7 +3410,7 @@ pub(crate) fn check_native_records(records: &[TableRecord], snapshot: Option<&Na
     for record in records {
         let captured = if record.late.is_some() { views.as_mut().and_then(Iterator::next) } else { None };
         if !record.resolve(captured) {
-            let current = record_at(record.handle);
+            let current = raw_record_at(record.handle);
             let bound = record.showing.as_ref().map(|(slot, resource)| (*slot,
                 heap(record.heap as This).host().and_then(|host| host.shows(*slot, resource))));
             crate::host::fail(format_args!(
@@ -3402,6 +3461,8 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::resource::trace_depth_view(resource, handle, "SRV");
     #[cfg(all(windows, feature = "diagnostics"))]
     if tracing::enabled!(tracing::Level::DEBUG)
         && crate::resource::is_resource(resource)
@@ -3540,6 +3601,8 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         #[cfg(feature = "diagnostics")]
         off16::placed(false, &resource, &desc);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        host::view_history::raw_creation(handle, &resource, &desc);
         let (resource, desc) = normal_placed(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
@@ -4261,6 +4324,58 @@ mod tests {
         tex[3] = 0;
         (tex[8], tex[9]) = (0, 0);
         assert_eq!(view(handle), Some(View::Placed(false, resource, tex)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_retained_untagged_sparse_slot_rejects_descriptor_writes() {
+        let (owner, handle) = test_view_heap(1);
+        let heap = heap(owner);
+        let empty = TableRecord::retain_untagged(heap, handle).expect("zeroed slot");
+        assert!(empty.resolve(None));
+        // SAFETY: this test owns the heap and writes exactly one record.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([131081, 0, 0]) };
+        assert!(!empty.resolve(None));
+        let untagged = TableRecord::retain_untagged(heap, handle).expect("untagged slot");
+        assert!(untagged.resolve(None));
+        create_srv(std::ptr::null(), std::ptr::null(), &[28, 4, 5768, 0, 0, 1, 0, 0, 0, 0], handle);
+        assert!(!untagged.resolve(None));
+        assert!(TableRecord::retain_untagged(heap, handle).is_none());
+        drop(untagged);
+        drop(empty);
+        test_release_heap(owner);
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn recorded_placed_texture_at_zero_stays_distinct_from_a_replacement_null_view() {
+        let (owner, handle) = test_view_heap(2);
+        let null = std::ptr::null();
+        let resource = [3, 0, 0, 0, 256, 0, 256, 0x70001, 98, 1, 0, 261, 0x300000, 0];
+        let mut srv = [98, 4, 0x1688, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
+        create_placed_srv(null, &resource, &srv, handle);
+        let placeholder = view(handle).expect("placed record at address zero");
+        assert!(!sparse_canonical_null_srv(&placeholder));
+        assert!(!sparse_null_srv(&placeholder));
+        let recorded = TableRecord::retain(heap(owner), handle, &placeholder).expect("recording");
+
+        srv[5] = 7;
+        srv[10] = 0x10000;
+        create_placed_srv(null, &resource, &srv, handle);
+        let placed_words = record_at(handle).expect("nonzero placed address");
+        assert_ne!(recorded.static_stamp().unwrap().1, placed_words);
+
+        let cube = [98, 9, 0x1688, 0, 0, 1, 0, 0, 0, 0];
+        create_srv(null, null, &cube, handle);
+        let typed_null = view(handle).expect("typed null record");
+        assert!(sparse_null_srv(&typed_null));
+        assert_eq!(sparse_texture_desc(&typed_null), Some((98, 9)));
+        assert_ne!(record_at(handle), Some(placed_words));
+        assert_eq!(recorded.recorded_view_at(0), Some((handle, recorded.static_stamp().unwrap().1, Some(placeholder))));
+        assert!(recorded.recorded_view_at(1).is_none());
+
+        drop(recorded);
+        test_release_heap(owner);
     }
 
     #[test]

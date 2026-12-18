@@ -1,7 +1,6 @@
-//! Strict, diagnostic entry point for logical Wave64 compute groups.
-//! Inspired by the Stage 6 CFG probe, but uses the translator's structured
-//! EXEC SSA and lowerer's actual cross-half demands. The experiment has no
-//! entry through the runtime pipeline or shader cache.
+//! Exact lowering for logical Wave64 compute groups.
+//! The paired scheduler uses the translator's structured EXEC SSA and the
+//! lowerer's cross-half demands to prove participation at rendezvous sites.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -18,10 +17,12 @@ use super::{HostShader, emit_program_plain, lower, safe_single_wave_widen};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Native,
+    #[cfg(any(test, feature = "diagnostics"))]
     PairedBaseline,
     PairedSelective,
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Execution {
     Independent,
@@ -30,6 +31,7 @@ pub enum Execution {
     FoldedWave32,
 }
 
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 #[derive(Debug)]
 pub struct Report {
     pub shader: HostShader,
@@ -221,42 +223,62 @@ fn descriptor_retries(
     p: &Program,
     st: &structure::Structured,
     res: &resource::Resources,
-) -> Vec<(usize, usize, Value)> {
+) -> Vec<(usize, usize, Vec<Value>)> {
     let mask = |inst: &ir::Inst| st.mask_bits(inst.read(Reg::S(EXEC))?, inst.read(Reg::S(EXEC + 1)));
     let mut out = Vec::new();
-    for &(b, cmp) in &res.waterfall.compares {
-        let block = &p.blocks[b];
+    for (b, block) in p.blocks.iter().enumerate() {
+        let compares: Vec<_> = res.waterfall.compares.iter()
+            .filter_map(|&(block, index)| (b == block).then_some(index)).collect();
+        if compares.is_empty() {
+            continue;
+        }
         let Exit::Branch { taken, not_taken } = block.exit else { continue };
         let [entry, retry] = block.preds.as_slice() else { continue };
         let (entry, retry) = if *entry == b { (*retry, *entry) } else { (*entry, *retry) };
         if taken != b || retry != b || !matches!(p.blocks[entry].exit, Exit::Jump(t) if t == b) {
             continue;
         }
-        let [read, compare, load, fetch, subtract, branch] = block.insts.as_slice() else { continue };
-        let site = (b, 3);
-        if cmp != 1 || read.name() != "v_readfirstlane_b32"
-            || !read.writes.iter().any(|&(_, v)| res.waterfall.reads.contains(&v))
-            || !compare.name().starts_with("v_cmpx_eq_")
-            || load.name() != "s_load_dwordx4" || !res.waterfall.loads.contains(&(b, 2))
-            || !fetch.name().starts_with("buffer_load_")
-            || !matches!(fetch.fields, crate::gfx10::Fields::Buffer { lds: false, .. })
-            || !res.descriptors.iter().any(|d| d.site == site
+        let offset_load = if let [read, compare, load, fetch, subtract, branch] = block.insts.as_slice() {
+            compares.as_slice() == [1] && read.name() == "v_readfirstlane_b32"
+            && read.writes.iter().any(|&(_, v)| res.waterfall.reads.contains(&v))
+            && compare.name().starts_with("v_cmpx_eq_")
+            && load.name() == "s_load_dwordx4" && res.waterfall.loads.contains(&(b, 2))
+            && fetch.name().starts_with("buffer_load_")
+            && matches!(fetch.fields, Fields::Buffer { lds: false, .. })
+            && res.descriptors.iter().any(|d| d.site == (b, 3)
                 && matches!(d.source, resource::Source::Loaded { load: (l, 2), .. } if l == b))
-            || subtract.name() != "s_andn2_wrexec_b64" || branch.name() != "s_cbranch_execnz"
-        {
+            && subtract.name() == "s_andn2_wrexec_b64" && branch.name() == "s_cbranch_execnz"
+        } else {
+            false
+        };
+        if !offset_load && !descriptor_sample_retry(p, b, &compares, res) {
             continue;
         }
         // The parent restores its incoming EXEC using a saved mask. Capture
         // it in the sole forward predecessor. This also excludes uses of the
         // physical retry mask between the read and parent restoration.
-        let Some(restore) = p.blocks[not_taken].insts.first() else { continue };
+        let successor = &p.blocks[not_taken];
+        let (restore_block, restore_pred) = if let Exit::Jump(join) = successor.exit
+            && successor.insts.iter().all(|i| matches!(i.name(), "s_branch" | "s_nop"))
+        {
+            (join, not_taken)
+        } else {
+            (not_taken, b)
+        };
+        let restore_block = &p.blocks[restore_block];
+        let Some(restore) = restore_block.insts.first() else { continue };
         if restore.name() != "s_mov_b64" || restore.write(Reg::S(EXEC)).is_none() {
             continue;
         }
+        let Some(edge) = restore_block.preds.iter().position(|&pred| pred == restore_pred) else { continue };
+        let restored = |reg| {
+            let value = restore.read(reg)?;
+            Some(restore_block.phis.iter().find(|phi| phi.value == value).map_or(value, |phi| phi.args[edge]))
+        };
         let Some(save) = p.blocks[entry].insts.iter().rev()
             .take_while(|i| i.write(Reg::S(EXEC)).is_none())
             .find(|i| i.name() == "s_mov_b64" && i.read(Reg::S(EXEC)).is_some()
-                && i.writes.iter().all(|&(reg, value)| restore.read(reg) == Some(value)))
+                && i.writes.iter().all(|&(reg, value)| restored(reg) == Some(value)))
         else { continue };
         // A live scalar could expose the final cohort's descriptor or SCC.
         // Follow PHI forwarding and refuse such observations everywhere.
@@ -280,32 +302,78 @@ fn descriptor_retries(
         // descriptor address and resource operands must come from this pass.
         let recurs: HashSet<_> = block.phis.iter().filter(|phi| scalar(phi.reg)
             && phi.args.iter().any(|arg| locals.contains(arg))).map(|phi| phi.value).collect();
-        if [read, compare, load, fetch].iter().any(|i| i.reads.iter().any(|(_, v)| recurs.contains(v))) {
+        if block.insts.iter().any(|i| i.name() != "s_andn2_wrexec_b64"
+            && i.reads.iter().any(|(_, v)| recurs.contains(v))) {
             continue;
         }
-        if let Some(value) = compare.write(Reg::S(EXEC))
-            && mask(save).is_some()
-        {
-            out.push((b, not_taken, value));
+        let masks: Vec<_> = compares.iter().filter_map(|&i| {
+            let inst = &block.insts[i];
+            if inst.name().starts_with("v_cmpx_") {
+                inst.write(Reg::S(EXEC))
+            } else if let Fields::Valu(valu) = &inst.fields
+                && let Some(Operand::Scalar { code, .. }) = valu.dst
+            {
+                inst.write(Reg::S(code))
+            } else {
+                None
+            }
+        }).collect();
+        if masks.len() == compares.len() && mask(save).is_some() {
+            out.push((b, not_taken, masks));
         }
     }
     out
 }
 
+/// A texture sample and its guarded register moves each execute once for a
+/// lane. The rest of the block exists only to select and retire the cohort.
+fn descriptor_sample_retry(p: &Program, b: usize, compares: &[usize], res: &resource::Resources) -> bool {
+    let block = &p.blocks[b];
+    let [body @ .., retry, branch] = block.insts.as_slice() else { return false };
+    if retry.name() != "s_xor_b64" || retry.write(Reg::S(EXEC)).is_none()
+        || branch.name() != "s_cbranch_execnz"
+    {
+        return false;
+    }
+    let Some((sample_index, sample)) = body.iter().enumerate().find(|(_, inst)| inst.name().starts_with("image_sample")) else {
+        return false;
+    };
+    if !res.descriptors.iter().any(|desc| {
+        desc.site == (b, sample_index) && desc.role == resource::Role::Resource
+    }) {
+        return false;
+    }
+    let exec = |inst: &ir::Inst| (inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)));
+    let vector_writes: HashSet<_> = body.iter().flat_map(|inst| inst.writes.iter())
+        .filter_map(|&(reg, _)| matches!(reg, Reg::V(_)).then_some(reg)).collect();
+    body.iter().enumerate().all(|(i, inst)| {
+        i == sample_index || compares.contains(&i) || match inst.name() {
+            "v_readfirstlane_b32" => inst.writes.iter().any(|&(_, v)| res.waterfall.reads.contains(&v))
+                && inst.reads.iter().all(|(reg, _)| !vector_writes.contains(reg)),
+            "s_and_b64" | "s_and_saveexec_b64" | "s_waitcnt" | "s_nop" => true,
+            "v_mov_b32" => exec(inst) == exec(sample)
+                && inst.reads.iter().all(|&(reg, _)| matches!(reg, Reg::V(_)) || [Reg::S(EXEC), Reg::S(EXEC + 1)].contains(&reg)),
+            _ => false,
+        }
+    })
+}
+
 /// Emit with the normal DXIL lowerer. The caller must establish the requested
 /// wave width on the test device. A refusal here intentionally has no
 /// approximate or production fallback.
+#[cfg(any(test, feature = "diagnostics"))]
 pub fn emit(
     container: &Container<'_>,
     native: &NativeProgram,
     program: &Program,
     mode: Mode,
 ) -> Result<Report, ShaderError> {
-    emit_impl(container, native, program, mode, false).map(|(report, _)| report)
+    emit_impl(container, native, program, mode, false, &[]).map(|(report, _)| report)
 }
 
 /// Qualify the separate two-logical-lanes-per-thread Wave32 path with
 /// ordered LDS. Its resource layout and thread count come from folding.
+#[cfg(any(test, feature = "diagnostics"))]
 pub fn emit_folded_wave32(
     container: &Container<'_>, native: &NativeProgram,
 ) -> Result<HostShader, ShaderError> {
@@ -320,6 +388,7 @@ pub fn emit_folded_wave32(
 /// result is usable only if the device supports that width.
 /// Other group layouts can also use folded banks for complete guest waves.
 /// This policy is for offline qualification and does not change runtime caches.
+#[cfg(any(test, feature = "diagnostics"))]
 pub fn emit_adaptive(
     container: &Container<'_>,
     native: &NativeProgram,
@@ -331,6 +400,7 @@ pub fn emit_adaptive(
 }
 
 /// Report the selected plan and sites that required wave-specific lowering.
+#[cfg(any(test, feature = "diagnostics"))]
 pub fn report_adaptive(
     container: &Container<'_>,
     native: &NativeProgram,
@@ -354,7 +424,7 @@ pub fn report_adaptive(
     if matches!(native.io, StageIo::Cs(cs) if group_size(cs.threads).is_some_and(|size| size != 64))
         && supported_waves.iter().any(|&width| matches!(width, 32 | 64))
     {
-        return match emit_impl(container, native, program, Mode::Native, true) {
+        return match emit_impl(container, native, program, Mode::Native, true, &[]) {
             Ok((report, _)) => Ok((Execution::Independent, report)),
             Err(error @ ShaderError::Unsupported { .. }) => folded().ok_or(error),
             Err(error) => Err(error),
@@ -369,7 +439,7 @@ pub fn report_adaptive(
         if !supported && !(mode == Mode::Native && supported_waves.contains(&32)) {
             continue;
         }
-        match emit_impl(container, native, program, mode, true) {
+        match emit_impl(container, native, program, mode, true, &[]) {
             Ok((_, false)) if !supported => continue,
             Ok((report, independent)) => {
                 let execution = if independent { Execution::Independent } else { execution };
@@ -380,6 +450,23 @@ pub fn report_adaptive(
         }
     }
     folded().ok_or(last_refusal)
+}
+
+/// Schedule one complete logical wave across two native waves. The ray
+/// traversal lifter has separate participation proofs and qualification.
+pub(super) fn paired_compute(
+    container: &Container<'_>, native: &NativeProgram, program: &Program, texture_view_loads: &[(usize, u32)],
+) -> Result<Option<HostShader>, ShaderError> {
+    if !matches!(native.io, StageIo::Cs(cs) if group_size(cs.threads) == Some(64))
+        || program.blocks.iter().flat_map(|block| &block.insts).any(|inst| inst.name().contains("bvh"))
+    {
+        return Ok(None);
+    }
+    match emit_impl(container, native, program, Mode::PairedSelective, false, texture_view_loads) {
+        Ok((report, _)) => Ok(Some(report.shader)),
+        Err(ShaderError::Unsupported { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn group_size([x, y, z]: [u32; 3]) -> Option<u32> {
@@ -396,6 +483,7 @@ fn emit_impl(
     program: &Program,
     mode: Mode,
     allow_independent: bool,
+    texture_view_loads: &[(usize, u32)],
 ) -> Result<(Report, bool), ShaderError> {
     struct Restore(Option<Experiment>, Vec<usize>, HashMap<Value, bool>);
     impl Drop for Restore {
@@ -445,28 +533,36 @@ fn emit_impl(
     // Software traversal uses the same per-lane descriptor proof as the
     // lifter. Keeping a proved retry would carry the descriptor result over
     // a dead back edge and put a full group vote after the callback load.
-    // The original graph is tracked again below after widening.
-    let paired_resources = if width == 32 && tracked.is_none() {
+    // Track the original graph to prove the retry before removing its edge.
+    // Descriptor sources are then checked with the actual widened guards.
+    let paired_resources = if tracked.is_none() {
         resource::track(original, &native.layout, native.stage, Some(&original_st)).ok()
     } else {
         None
     };
-    let retries = tracked.as_ref().or(paired_resources.as_ref())
+    let original_resources = tracked.as_ref().or(paired_resources.as_ref());
+    let retries = original_resources
         .map_or_else(Vec::new, |res| descriptor_retries(original, &original_st, res));
-    let compares: HashSet<_> = retries.iter().map(|&(_, _, v)| v).collect();
-    let projected: HashSet<_> = retries.iter().map(|&(block, _, _)| block).collect();
+    let compares: HashSet<_> = retries.iter().flat_map(|(_, _, masks)| masks.iter().copied()).collect();
+    let projected: HashSet<_> = retries.iter().map(|(block, _, _)| *block).collect();
     let projected_reads: HashSet<_> = projected.iter()
-        .flat_map(|&block| original.blocks[block].insts[0].writes.iter().map(|&(_, value)| value))
+        .flat_map(|&block| original.blocks[block].insts.iter())
+        .filter(|inst| inst.name() == "v_readfirstlane_b32")
+        .flat_map(|inst| inst.writes.iter().map(|&(_, value)| value))
         .collect();
+    let mut projection = original_resources.map_or_else(resource::Waterfall::default, |res| res.waterfall.clone());
+    projection.compares.retain(|&(block, _)| projected.contains(&block));
+    projection.loads.retain(|&(block, _)| projected.contains(&block));
+    projection.reads.retain(|value| projected_reads.contains(value));
     let mut program = Cow::Borrowed(original);
-    for &(b, exit, _) in &retries {
-        let block = &mut program.to_mut().blocks[b];
-        let retry = block.preds.iter().position(|&pred| pred == b).expect("proved retry predecessor");
+    for (b, exit, _) in &retries {
+        let block = &mut program.to_mut().blocks[*b];
+        let retry = block.preds.iter().position(|pred| pred == b).expect("proved retry predecessor");
         block.preds.remove(retry);
         for phi in &mut block.phis {
             phi.args.remove(retry);
         }
-        block.exit = Exit::Jump(exit);
+        block.exit = Exit::Jump(*exit);
     }
     let program = program.as_ref();
     let structure_wide = |wide: &HashSet<usize>| structure::structure_projected(program, wide, &HashSet::new(), &compares);
@@ -496,6 +592,7 @@ fn emit_impl(
     // The lifter replaces traversal branches and builds its own per-lane
     // callback entry. Widening those guest branches can change their EXEC
     // guards before the lifter checks the callback's independence.
+    #[cfg(any(test, feature = "diagnostics"))]
     let lifted = if let Some(res) = tracked.as_ref() {
         lower::ray_traversal_blocks(&lower::Parts {
             native, p: program, st: &st, io: &io, res,
@@ -504,6 +601,8 @@ fn emit_impl(
     } else {
         HashSet::new()
     };
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let lifted = HashSet::<usize>::new();
     let mut wide = HashSet::new();
     let mut exchanges = Vec::new();
     for (branch, region) in lower::lane_regions(&st)
@@ -531,7 +630,9 @@ fn emit_impl(
         // original logical-wave decision. The DXIL lowerer must validate the
         // final control graph before this alternative can return a shader.
         wide.extend(reachable.iter().copied().filter(|&b| st.wave_any[b].is_some()));
-    } else if mode == Mode::PairedBaseline {
+    }
+    #[cfg(any(test, feature = "diagnostics"))]
+    if !group_schedule && mode == Mode::PairedBaseline {
         wide.extend(reachable.iter().copied().filter(|&block| {
             !lifted.contains(&block) && joins[block].is_some() && st.wave_any[block].is_some()
                 && matches!(st.exits[block], structure::LaneExit::Branch { taken, not_taken, .. }
@@ -542,16 +643,9 @@ fn emit_impl(
         st = structure_wide(&wide)?;
     }
     loop {
-        let mut res = if retries.is_empty() {
-            resource::track(program, &native.layout, native.stage, Some(&st))?
-        } else {
-            let original_st = structure::structure_wide(original, &wide)?;
-            let res = resource::track(original, &native.layout, native.stage, Some(&original_st))?;
-            if descriptor_retries(original, &original_st, &res) != retries {
-                return Err(refused("wave widening changed the proved descriptor retry"));
-            }
-            res
-        };
+        let mut res = resource::track_projected(program, &native.layout, native.stage, Some(&st), projection.clone())?;
+        // The schedule preserves the Gen9 instruction offsets used by FSSM.
+        res.texture_view_loads = texture_view_loads.to_vec();
         // Per-lane descriptor selection also replaces v_readfirstlane and
         // the EXEC compare. Leaving those substitutions on a surviving
         // retry makes its first cohort cover every lane, including when a
